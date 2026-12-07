@@ -114,7 +114,7 @@ function parseGifStream(bytes: Uint8Array, collectLzwData: boolean): ParsedGifSt
   const gctSize = 1 << ((packed & 0x07) + 1);
 
   let pos = 13;
-  let globalColorTable = new Uint8Array(0);
+  let globalColorTable: Uint8Array = new Uint8Array(0);
   if (hasGct) {
     const gctBytes = gctSize * 3;
     if (pos + gctBytes > bytes.length) {
@@ -203,7 +203,7 @@ function parseGifStream(bytes: Uint8Array, collectLzwData: boolean): ParsedGifSt
       const interlaced = (imgPacked & 0x40) !== 0;
       const lctSize = 1 << ((imgPacked & 0x07) + 1);
 
-      let colorTable = globalColorTable;
+      let colorTable: Uint8Array = globalColorTable;
       if (hasLct) {
         const lctBytes = lctSize * 3;
         if (pos + lctBytes > bytes.length) break;
