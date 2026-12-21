@@ -18,6 +18,9 @@
 #if __has_include(<esp_arduino_version.h>)
   #include <esp_arduino_version.h>
 #endif
+#if __has_include(<esp_idf_version.h>)
+  #include <esp_idf_version.h>
+#endif
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
@@ -28,15 +31,33 @@
 #include <AnimatedGIF.h>
 
 // ============================================================
-// PILIH PERANGKAT TARGET (aktifkan SALAH SATU saja)
+// PILIH PERANGKAT TARGET
+// Otomatis mengikuti pilihan Board di Arduino IDE:
+// - ESP32C3 Dev Module -> DEVICE_A (ESP32-C3 Super Mini)
+// - ESP32 Dev Module   -> DEVICE_B (ESP32 DevKit V1)
+// (Opsional: uncomment salah satu jika ingin memaksa manual)
 // ============================================================
-#define DEVICE_A   // ESP32-C3 Super Mini + TFT 1.3" ST7789 240x240 (Initiator / Sisi Kiri)
-// #define DEVICE_B // ESP32 DevKit V1 + TFT 1.69" ST7789 240x280 (Responder / Sisi Kanan)
+// #define DEVICE_A   // ESP32-C3 Super Mini + TFT 1.3" ST7789 240x240 (Initiator / Sisi Kiri)
+// #define DEVICE_B   // ESP32 DevKit V1 + TFT 1.69" ST7789 240x280 (Responder / Sisi Kanan)
+
+#if !defined(DEVICE_A) && !defined(DEVICE_B)
+  #if defined(CONFIG_IDF_TARGET_ESP32C3)
+    #define DEVICE_A
+  #elif defined(CONFIG_IDF_TARGET_ESP32)
+    #define DEVICE_B
+  #else
+    #error "Board tidak dikenali otomatis! Aktifkan manual: #define DEVICE_A atau #define DEVICE_B."
+  #endif
+#endif
 
 #if defined(DEVICE_A) && defined(DEVICE_B)
   #error "Aktifkan hanya salah satu: DEVICE_A atau DEVICE_B!"
-#elif !defined(DEVICE_A) && !defined(DEVICE_B)
-  #error "Pilih salah satu perangkat: #define DEVICE_A atau #define DEVICE_B!"
+#endif
+
+#if defined(DEVICE_A) && defined(CONFIG_IDF_TARGET_ESP32)
+  #error "Board Arduino IDE = ESP32 DevKit, tapi DEVICE_A aktif (GPIO6/7/10 bentrok pin flash)! Comment #define DEVICE_A atau aktifkan #define DEVICE_B."
+#elif defined(DEVICE_B) && defined(CONFIG_IDF_TARGET_ESP32C3)
+  #error "Board Arduino IDE = ESP32-C3, tapi DEVICE_B aktif! Comment #define DEVICE_B atau aktifkan #define DEVICE_A."
 #endif
 
 // ---------- URL API SERVER NEXT.JS ----------
@@ -49,6 +70,11 @@ const char* API_URL = "https://jipaw.vercel.app/api/get-gifs";
 #define RSSI_NEAR_THRESHOLD   -52
 #define COOP_TOUCH_WINDOW_MS  1500
 #define PEER_LOST_TIMEOUT_MS  6000
+
+// ESP32-C3 Super Mini terkenal mengalami distorsi TX/drop daya di 19.5 dBm (default)
+// sehingga bisa RX tapi gagal TX ke ESP32 DevKit. 8.5 dBm adalah titik paling stabil
+// (bisa dicoba WIFI_POWER_11dBm atau WIFI_POWER_5dBm bila masih ada packet loss).
+#define C3_TX_POWER           WIFI_POWER_8_5dBm
 
 // ---------- KONFIGURASI HARDWARE PER PERANGKAT ----------
 #if defined(DEVICE_A)
@@ -87,8 +113,8 @@ const char* API_URL = "https://jipaw.vercel.app/api/get-gifs";
   #define TFT_SCK       18    // D18
   #define TFT_MOSI      23    // D23
 
-  #define BTN_LEFT_PIN  25    // PB1 (INPUT_PULLUP)
-  #define BTN_RIGHT_PIN 26    // PB2 (INPUT_PULLUP)
+  #define BTN_LEFT_PIN  26    // PB2 (INPUT_PULLUP - posisi fisik kiri)
+  #define BTN_RIGHT_PIN 25    // PB1 (INPUT_PULLUP - posisi fisik kanan)
   #define BTN_OK_PIN    27    // PB3 (INPUT_PULLUP: tap=OK, tahan=BACK)
   #define TOUCH_PIN     33    // TTP223 aktif HIGH (tap=OK/interaksi, tahan=BACK)
   #define BUZZER_PIN    13    // Basis 2N2222 lewat R1 1K
@@ -110,21 +136,67 @@ enum { EV_NONE, EV_LEFT, EV_RIGHT, EV_OK, EV_BACK, EV_TOUCH_TAP };
 enum { SC_MENU, SC_WIFI, SC_PASS, SC_WORDS, SC_EYES, SC_GIF, SC_RADAR };
 int screen = SC_MENU;
 
+// ---------- TIPE DATA ESP-NOW (di atas fungsi pertama agar aman untuk auto-prototype Arduino IDE) ----------
+#define ESPNOW_MAGIC 0x4A50  // "JP"
+
+enum EspPacketType : uint8_t {
+  PKT_PING         = 1,
+  PKT_MEET_START   = 2,
+  PKT_DUET_STEP    = 3,
+  PKT_THROW_ARRIVE = 4,
+  PKT_TOUCH_SYNC   = 5,
+  PKT_COOP_FIRE    = 6,
+  PKT_BYE          = 7
+};
+
+struct __attribute__((packed)) EspNowPacket {
+  uint16_t magic;
+  uint8_t  type;
+  uint8_t  param;
+  uint16_t value;
+};
+
+struct QueuedPacket {
+  EspNowPacket pkt;
+  int rssi;
+};
+
+// ---------- TIPE DATA IDLE MATA (di atas fungsi pertama untuk auto-prototype Arduino IDE) ----------
+enum EyeMood { EYE_NORMAL, EYE_KAGET, EYE_MARAH, EYE_SENANG };
+struct EyeNote {
+  int frek;
+  int lama;
+};
+
 // ---------- MANAJEMEN MEMORI CANVAS (HEMAT RAM ESP32-C3) ----------
-bool ensureCanvas() {
-  if (canvas != nullptr) return true;
-  canvas = new (std::nothrow) GFXcanvas16(SCREEN_W, 120);
+int canvasH = 0;
+
+bool ensureCanvasSize(int h) {
+  if (canvas != nullptr && canvasH == h) return true;
+  if (canvas != nullptr) {
+    delete canvas;
+    canvas = nullptr;
+    canvasH = 0;
+  }
+  canvas = new (std::nothrow) GFXcanvas16(SCREEN_W, h);
   if (canvas != nullptr && canvas->getBuffer() == nullptr) {
     delete canvas;
     canvas = nullptr;
+    return false;
   }
+  if (canvas != nullptr) canvasH = h;
   return canvas != nullptr;
+}
+
+bool ensureCanvas() {
+  return ensureCanvasSize(120);
 }
 
 void releaseCanvas() {
   if (canvas != nullptr) {
     delete canvas;
     canvas = nullptr;
+    canvasH = 0;
   }
 }
 
@@ -237,6 +309,7 @@ int readEvent() {
   }
 
   // 2. Pembacaan sensor sentuh TTP223 (aktif HIGH)
+  // Di mode SC_EYES, sensor sentuh ditangani penuh oleh readEyeTouch() (tap/double-tap/hold)
   bool touchRaw = (digitalRead(TOUCH_PIN) == HIGH);
   if (touchRaw != touchLast) { touchLast = touchRaw; touchChanged = now; }
   if (now - touchChanged > 35 && touchRaw != touchStable) {
@@ -245,12 +318,12 @@ int readEvent() {
       touchPressed = now;
       touchLongSent = false;
     } else if (!touchLongSent) {
-      return EV_TOUCH_TAP;
+      if (screen != SC_EYES) return EV_TOUCH_TAP;
     }
   }
   if (touchStable && !touchLongSent && now - touchPressed > 700) {
     touchLongSent = true;
-    return EV_BACK;
+    if (screen != SC_EYES) return EV_BACK;
   }
 
   return EV_NONE;
@@ -369,7 +442,11 @@ void drawWifiList() {
 void openWifi() {
   releaseCanvas();
   message("Mencari", "WiFi terdekat...", ST77XX_CYAN);
+  WiFi.setAutoReconnect(true);
   WiFi.mode(WIFI_STA);
+#if defined(DEVICE_A)
+  WiFi.setTxPower(C3_TX_POWER);
+#endif
   Serial.printf("%s | MAC: %s\n", DEVICE_NAME, WiFi.macAddress().c_str());
   if (WiFi.status() != WL_CONNECTED) WiFi.disconnect();
   delay(100);
@@ -511,98 +588,274 @@ void updateWords() {
   }
 }
 
-// ---------- IDLE MATA (+ REAKSI SENTUH) ----------
-float eyeX = 0, eyeY = 0;
-int targetX = 0, targetY = 0;
-unsigned long nextLook = 0, nextBlink = 0, blinkStart = 0, happyUntil = 0;
-bool blinking = false;
+// ---------- IDLE MATA (ADAPTASI REFERENSI: NORMAL, KAGET, MARAH, SENANG) ----------
+const unsigned long EYE_DEBOUNCE_MS = 30;
+const unsigned long EYE_HOLD_MS     = 600;   // lebih lama dari ini = ditahan (SENANG)
+const unsigned long EYE_DOUBLE_MS   = 300;   // jeda maksimal antar 2 tap (MARAH)
 
-void triggerHappyEyes() {
-  happyUntil = millis() + 1800;
-  beepHappy();
+const uint16_t EYE_BLACK = 0x0000;
+const uint16_t EYE_CYAN  = 0x07FF;
+const uint16_t EYE_WHITE = 0xFFFF;
+const uint16_t EYE_RED   = 0xF800;
+const uint16_t EYE_PINK  = 0xFB56;
+
+const int EYE_CH = 160;                      // Tinggi canvas mata (240x160, di tengah layar)
+
+EyeMood eyeMood = EYE_NORMAL;
+unsigned long eyeMoodEnd = 0;
+
+// Ukuran & posisi mata saat ini (bergerak halus menuju target)
+float eyeW = 72.0f, eyeH = 92.0f, eyeShiftX = 0.0f, eyeShiftY = 0.0f;
+float eyeLookX = 0.0f, eyeLookY = 0.0f;
+unsigned long eyeNextBlink = 2000, eyeBlinkStart = 0, eyeNextLook = 1500;
+unsigned long eyeLastFrame = 0;
+
+// Status sensor sentuh khusus mode Idle Mata
+bool eyeTouchStable = false, eyeTouchRaw = false, eyeHolding = false;
+unsigned long eyeTouchChanged = 0, eyePressStart = 0, eyeReleaseAt = 0;
+int eyeTapCount = 0;
+
+// Melodi non-blocking: {frekuensi Hz, lama ms}, 0 = jeda, {0, 0} = selesai
+const EyeNote EYE_SFX_KAGET[]  = {{900, 60}, {1800, 120}, {0, 0}};
+const EyeNote EYE_SFX_MARAH[]  = {{300, 150}, {0, 50}, {250, 150}, {0, 50}, {200, 300}, {0, 0}};
+const EyeNote EYE_SFX_SENANG[] = {{1047, 100}, {1319, 100}, {1568, 100}, {2093, 200}, {0, 0}};
+
+const EyeNote *eyeMelody = nullptr;
+unsigned long eyeNoteEnd = 0;
+
+void stopEyeMelody() {
+  eyeMelody = nullptr;
+  stopBuzzerNow();
+}
+
+void playCurrentEyeNote() {
+  if (!eyeMelody) return;
+  buzzerActive = false;                      // Buzzer dikendalikan melodi mata
+  if (eyeMelody->frek > 0) {
+    tone(BUZZER_PIN, eyeMelody->frek);
+  } else {
+    stopBuzzerNow();
+  }
+  eyeNoteEnd = millis() + eyeMelody->lama;
+}
+
+void updateEyeSound() {
+  if (!eyeMelody || (long)(millis() - eyeNoteEnd) < 0) return;
+  eyeMelody++;
+  if (eyeMelody->lama == 0) {
+    stopEyeMelody();
+  } else {
+    playCurrentEyeNote();
+  }
+}
+
+void setEyeMood(EyeMood m, unsigned long durasi) {
+  eyeMood = m;
+  eyeMoodEnd = millis() + durasi;
+  eyeBlinkStart = 0;
+
+  if (m == EYE_KAGET) eyeMelody = EYE_SFX_KAGET;
+  else if (m == EYE_MARAH) eyeMelody = EYE_SFX_MARAH;
+  else if (m == EYE_SENANG) eyeMelody = EYE_SFX_SENANG;
+  else eyeMelody = nullptr;
+
+  if (eyeMelody) playCurrentEyeNote();
+}
+
+void enterEyesMode() {
+  unsigned long now = millis();
+  screen = SC_EYES;
+  stopEyeMelody();
+  tft.fillScreen(EYE_BLACK);
+
+  eyeMood = EYE_NORMAL;
+  eyeMoodEnd = 0;
+  eyeW = 72.0f;
+  eyeH = 92.0f;
+  eyeShiftX = 0.0f;
+  eyeShiftY = 0.0f;
+  eyeLookX = 0.0f;
+  eyeLookY = 0.0f;
+  eyeBlinkStart = 0;
+  eyeNextBlink = now + 2000;
+  eyeNextLook = now + 1500;
+  eyeLastFrame = 0;
+
+  bool raw = (digitalRead(TOUCH_PIN) == HIGH);
+  eyeTouchStable = raw;
+  eyeTouchRaw = raw;
+  eyeHolding = false;
+  eyeTouchChanged = now;
+  eyePressStart = now;
+  eyeReleaseAt = now;
+  eyeTapCount = 0;
+}
+
+void closeEyesMode() {
+  stopEyeMelody();
+  releaseCanvas();
+}
+
+void readEyeTouch() {
+  unsigned long now = millis();
+  bool baca = (digitalRead(TOUCH_PIN) == HIGH);
+
+  if (baca != eyeTouchRaw) {
+    eyeTouchRaw = baca;
+    eyeTouchChanged = now;
+  }
+
+  if (now - eyeTouchChanged >= EYE_DEBOUNCE_MS && baca != eyeTouchStable) {
+    eyeTouchStable = baca;
+    if (eyeTouchStable) {                    // baru disentuh
+      eyePressStart = now;
+    } else if (eyeHolding) {                 // dilepas setelah ditahan
+      eyeHolding = false;
+      eyeMoodEnd = now + 800;                // senangnya masih sisa sebentar
+    } else {                                 // dilepas setelah tap pendek
+      eyeTapCount++;
+      eyeReleaseAt = now;
+      if (eyeTapCount == 2) {
+        eyeTapCount = 0;
+        setEyeMood(EYE_MARAH, 2500);
+        Serial.println("[EYES] DOUBLE TAP -> MARAH");
+      }
+    }
+  }
+
+  // Ditahan -> SENANG selama ditahan
+  if (eyeTouchStable && !eyeHolding && now - eyePressStart >= EYE_HOLD_MS) {
+    eyeHolding = true;
+    eyeTapCount = 0;
+    setEyeMood(EYE_SENANG, 0);
+    Serial.println("[EYES] DITAHAN -> SENANG");
+  }
+
+  // Sekali tap: pastikan tidak ada tap kedua yang menyusul -> KAGET
+  if (eyeTapCount == 1 && !eyeTouchStable && now - eyeReleaseAt > EYE_DOUBLE_MS) {
+    eyeTapCount = 0;
+    setEyeMood(EYE_KAGET, 1500);
+    Serial.println("[EYES] SINGLE TAP -> KAGET");
+  }
+}
+
+void updateEyeAnimation() {
+  unsigned long now = millis();
+
+  if (eyeMood != EYE_NORMAL && !eyeHolding && (long)(now - eyeMoodEnd) >= 0) {
+    eyeMood = EYE_NORMAL;
+  }
+
+  float tW = 72.0f, tH = 92.0f, tX = 0.0f, tY = 0.0f;
+
+  if (eyeMood == EYE_NORMAL) {
+    if (now >= eyeNextLook) {                // melirik acak
+      eyeLookX = (float)random(-18, 19);
+      eyeLookY = (float)random(-11, 12);
+      eyeNextLook = now + random(1000, 3000);
+    }
+    tX = eyeLookX;
+    tY = eyeLookY;
+
+    if (now >= eyeNextBlink) {               // kedip acak
+      eyeBlinkStart = now;
+      eyeNextBlink = now + random(2000, 5000);
+    }
+    if (eyeBlinkStart && now - eyeBlinkStart < 150) tH = 8.0f;
+  } else if (eyeMood == EYE_KAGET) {
+    tW = 84.0f;
+    tH = 116.0f;
+  } else if (eyeMood == EYE_MARAH) {
+    tH = 78.0f;
+    tX = ((now / 60) % 2) ? 6.0f : -6.0f;    // gemetar
+  } else if (eyeMood == EYE_SENANG) {
+    tY = sinf(now / 120.0f) * 8.0f;          // goyang naik turun
+  }
+
+  // Easing halus: tiap frame menempuh setengah jarak ke target
+  eyeW      += (tW - eyeW)      * 0.5f;
+  eyeH      += (tH - eyeH)      * 0.5f;
+  eyeShiftX += (tX - eyeShiftX) * 0.5f;
+  eyeShiftY += (tY - eyeShiftY) * 0.5f;
+}
+
+void drawEyeHeart(Adafruit_GFX &g, int x, int y, int r) {
+  g.fillCircle(x - r, y, r, EYE_PINK);
+  g.fillCircle(x + r, y, r, EYE_PINK);
+  g.fillTriangle(x - 2 * r, y + r / 2, x + 2 * r, y + r / 2, x, y + 3 * r, EYE_PINK);
+}
+
+void drawSingleEye(Adafruit_GFX &g, int centerX, int baseY, bool isLeft) {
+  int w = (int)eyeW;
+  int h = (int)eyeH;
+  int x = centerX - w / 2 + (int)eyeShiftX;
+  int y = baseY + EYE_CH / 2 - h / 2 + (int)eyeShiftY;
+  int r = min(22, h / 2);
+  uint16_t warna = (eyeMood == EYE_MARAH) ? EYE_RED : EYE_CYAN;
+
+  g.fillRoundRect(x, y, w, h, r, warna);
+
+  if (eyeMood == EYE_NORMAL && h > 28) {     // kilau mata
+    g.fillCircle(x + w - 20, y + 20, 8, EYE_WHITE);
+  } else if (eyeMood == EYE_MARAH) {         // alis miring: potong atas pakai segitiga hitam
+    if (isLeft) g.fillTriangle(x, y - 1, x + w, y - 1, x + w, y + h / 2, EYE_BLACK);
+    else        g.fillTriangle(x, y - 1, x + w, y - 1, x, y + h / 2, EYE_BLACK);
+  } else if (eyeMood == EYE_SENANG) {        // bentuk ^ ^ : potong bawah pakai lingkaran hitam
+    int cutTop = y + h * 6 / 10;
+    g.fillRect(x, cutTop, w, h - (h * 6 / 10) + 2, EYE_BLACK);
+    g.fillCircle(x + w / 2, y + h * 7 / 10, max(4, w / 2 - 5), EYE_BLACK);
+  }
 }
 
 void renderEyesTo(Adafruit_GFX &g, int baseY) {
-  unsigned long now = millis();
-  g.fillScreen(ST77XX_BLACK);
+  g.fillRect(0, baseY, SCREEN_W, EYE_CH, EYE_BLACK);
+  drawSingleEye(g, 68, baseY, true);
+  drawSingleEye(g, 172, baseY, false);
 
-  if (now < happyUntil) {
-    int lx = 70 + (int)(eyeX * 0.3f);
-    int rx = 170 + (int)(eyeX * 0.3f);
-    int cy = baseY + 65;
-    g.fillCircle(lx, cy, 32, ST77XX_CYAN);
-    g.fillCircle(lx, cy + 16, 30, ST77XX_BLACK);
-    g.fillCircle(rx, cy, 32, ST77XX_CYAN);
-    g.fillCircle(rx, cy + 16, 30, ST77XX_BLACK);
-    g.fillCircle(lx - 26, cy + 14, 7, ST77XX_MAGENTA);
-    g.fillCircle(rx + 26, cy + 14, 7, ST77XX_MAGENTA);
-    return;
+  if (eyeMood == EYE_SENANG) {
+    g.fillRoundRect(24, baseY + 124, 44, 13, 6, EYE_PINK);   // pipi merona kiri
+    g.fillRoundRect(172, baseY + 124, 44, 13, 6, EYE_PINK);  // pipi merona kanan
+    int naik = (millis() / 15) % 56;
+    drawEyeHeart(g, 120, baseY + 84 - naik, 6);              // hati melayang
   }
-
-  int h = 90;
-  if (blinking) {
-    long t = now - blinkStart;
-    if (t < 200) h = max(6L, labs(t - 100) * 90 / 100);
-    else { blinking = false; nextBlink = now + random(2000, 5000); }
-  }
-  int r = min(22, h / 2);
-  int top = baseY + 60 + (int)eyeY - h / 2;
-  g.fillRoundRect(35 + (int)eyeX, top, 70, h, r, ST77XX_CYAN);
-  g.fillRoundRect(135 + (int)eyeX, top, 70, h, r, ST77XX_CYAN);
 }
 
 void updateEyes() {
+  readEyeTouch();                            // dibaca terus, tanpa delay()
+  updateEyeSound();
+
   unsigned long now = millis();
-  if (now >= nextLook) {
-    targetX = random(-20, 21);
-    targetY = random(-12, 13);
-    nextLook = now + random(800, 2500);
-  }
-  eyeX += (targetX - eyeX) * 0.25f;
-  eyeY += (targetY - eyeY) * 0.25f;
+  if (eyeLastFrame != 0 && now - eyeLastFrame < 33) return;  // ~30 fps
+  eyeLastFrame = now;
 
-  if (!blinking && now >= nextBlink) { blinking = true; blinkStart = now; }
+  updateEyeAnimation();
 
-  if (ensureCanvas()) {
+  int screenY = UI_Y + (240 - EYE_CH) / 2;   // UI_Y + 40 (tengah simetris di 240x240 & 240x280)
+  if (ensureCanvasSize(EYE_CH)) {
     renderEyesTo(*canvas, 0);
-    tft.drawRGBBitmap(0, UI_Y + 60, canvas->getBuffer(), SCREEN_W, 120);
+    tft.drawRGBBitmap(0, screenY, canvas->getBuffer(), SCREEN_W, EYE_CH);
   } else {
-    tft.fillRect(0, UI_Y + 60, SCREEN_W, 120, ST77XX_BLACK);
-    renderEyesTo(tft, UI_Y + 60);
+    renderEyesTo(tft, screenY);
   }
 }
 
 // ============================================================
 // FITUR ESP-NOW: RADAR PROXIMITY + REUNION + LINTAS LAYAR + CO-OP COMBO
 // ============================================================
-#define ESPNOW_MAGIC 0x4A50  // "JP"
-
-enum EspPacketType : uint8_t {
-  PKT_PING         = 1,
-  PKT_MEET_START   = 2,
-  PKT_DUET_STEP    = 3,
-  PKT_THROW_ARRIVE = 4,
-  PKT_TOUCH_SYNC   = 5,
-  PKT_COOP_FIRE    = 6,
-  PKT_BYE          = 7
-};
-
-struct __attribute__((packed)) EspNowPacket {
-  uint16_t magic;
-  uint8_t  type;
-  uint8_t  param;
-  uint16_t value;
-};
-
-struct QueuedPacket {
-  EspNowPacket pkt;
-  int rssi;
-};
-
 static portMUX_TYPE espNowMux = portMUX_INITIALIZER_UNLOCKED;
 static const int RX_QUEUE_SIZE = 8;
 static QueuedPacket rxQueue[RX_QUEUE_SIZE];
 static volatile int rxHead = 0, rxTail = 0;
+
+// Diagnostik ESP-NOW (membantu pantau TX/RX & channel secara langsung)
+static volatile uint32_t espNowTxOk = 0;
+static volatile uint32_t espNowTxFail = 0;
+static volatile uint32_t espNowTxErr = 0;
+static volatile uint32_t espNowRxCount = 0;
+static volatile uint32_t espNowWrongMacCount = 0;
+static uint8_t lastWrongMac[6] = {0};
+static uint8_t radarActiveChannel = ESPNOW_CHANNEL;
+static unsigned long lastRadarDebugLog = 0;
 
 #if !(defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3)
 // Fallback penangkap RSSI untuk ESP32 Arduino Core 2.x
@@ -621,13 +874,21 @@ void onPromiscuousRx(void *buf, wifi_promiscuous_pkt_type_t type) {
 
 void enqueueIncomingPacket(const uint8_t *srcMac, const uint8_t *data, int len, int rssi) {
   if (!srcMac || !data || len != (int)sizeof(EspNowPacket)) return;
-  if (memcmp(srcMac, PEER_MAC, 6) != 0) return;
 
   EspNowPacket incoming;
   memcpy(&incoming, data, sizeof(EspNowPacket));
   if (incoming.magic != ESPNOW_MAGIC) return;
 
+  if (memcmp(srcMac, PEER_MAC, 6) != 0) {
+    portENTER_CRITICAL(&espNowMux);
+    memcpy(lastWrongMac, srcMac, 6);
+    espNowWrongMacCount++;
+    portEXIT_CRITICAL(&espNowMux);
+    return;
+  }
+
   portENTER_CRITICAL(&espNowMux);
+  espNowRxCount++;
   int nextHead = (rxHead + 1) % RX_QUEUE_SIZE;
   if (nextHead != rxTail) {
     rxQueue[rxHead].pkt = incoming;
@@ -635,6 +896,17 @@ void enqueueIncomingPacket(const uint8_t *srcMac, const uint8_t *data, int len, 
     rxHead = nextHead;
   }
   portEXIT_CRITICAL(&espNowMux);
+}
+
+#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+void onEspNowSend(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
+  (void)tx_info;
+#else
+void onEspNowSend(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  (void)mac_addr;
+#endif
+  if (status == ESP_NOW_SEND_SUCCESS) espNowTxOk++;
+  else espNowTxFail++;
 }
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -666,7 +938,9 @@ void sendEspPacket(EspPacketType type, uint8_t param = 0, uint16_t value = 0) {
   pkt.type = (uint8_t)type;
   pkt.param = param;
   pkt.value = value;
-  esp_now_send(PEER_MAC, (const uint8_t *)&pkt, sizeof(pkt));
+  if (esp_now_send(PEER_MAC, (const uint8_t *)&pkt, sizeof(pkt)) != ESP_OK) {
+    espNowTxErr++;
+  }
 }
 
 // ---------- STATE RADAR & EVENT ----------
@@ -805,7 +1079,9 @@ void drawRadarStatusBar(bool peerVisible) {
   tft.drawRoundRect(40, UI_Y + 198, 160, 12, 4, ST77XX_WHITE);
   if (barW > 0) tft.fillRect(42, UI_Y + 200, barW, 8, col);
 
-  String rssiTxt = peerVisible ? (String(avgRssi) + " dBm") : "Menunggu sinyal...";
+  String rssiTxt = peerVisible
+    ? (String(avgRssi) + " dBm | RX:" + String((unsigned long)espNowRxCount))
+    : ("Ch" + String(radarActiveChannel) + " TX:" + String((unsigned long)espNowTxOk) + "/" + String((unsigned long)espNowTxFail) + " RX:0");
   centerText(tft, rssiTxt, UI_Y + 214, 1, ST77XX_WHITE);
 }
 
@@ -1272,13 +1548,41 @@ void openRadar() {
   message("ESP-NOW", "Menyiapkan Radar...", ST77XX_GREEN);
 
   wifiWasConnectedBeforeRadar = (WiFi.status() == WL_CONNECTED);
+
+  // Matikan auto-reconnect & modem sleep supaya channel tidak loncat & radio RX selalu aktif
+  WiFi.setAutoReconnect(false);
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  Serial.printf("%s | MAC: %s\n", DEVICE_NAME, WiFi.macAddress().c_str());
-  WiFi.disconnect(false);
-  delay(80);
+  WiFi.disconnect(false, true);
+  delay(120);
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+#if defined(DEVICE_A)
+  // Turunkan daya TX ESP32-C3 Super Mini agar paket TX bersih & terbaca ESP32 DevKit
+  WiFi.setTxPower(C3_TX_POWER);
+#endif
+
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
 
   // Kunci channel ESP-NOW agar Device A & B selalu bertemu meski offline
-  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  esp_err_t chErr = esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (chErr != ESP_OK) {
+    delay(100);
+    chErr = esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  }
+  wifi_second_chan_t secCh = WIFI_SECOND_CHAN_NONE;
+  esp_wifi_get_channel(&radarActiveChannel, &secCh);
+
+#if !(defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3)
+  // Paksa PHY rate 1 Mbps DSSS (paling stabil antar ESP32-C3 dan ESP32 DevKit)
+  esp_wifi_config_espnow_rate(WIFI_IF_STA, WIFI_PHY_RATE_1M_L);
+#endif
+
+  Serial.printf("[RADAR] %s | MAC: %s | Peer: %02X:%02X:%02X:%02X:%02X:%02X | Ch: %u (err=%d)\n",
+                DEVICE_NAME, WiFi.macAddress().c_str(),
+                PEER_MAC[0], PEER_MAC[1], PEER_MAC[2], PEER_MAC[3], PEER_MAC[4], PEER_MAC[5],
+                radarActiveChannel, (int)chErr);
 
   if (esp_now_init() != ESP_OK) {
     beepError();
@@ -1288,12 +1592,13 @@ void openRadar() {
     return;
   }
 
+  esp_now_register_send_cb(onEspNowSend);
   esp_now_register_recv_cb(onEspNowRecv);
 
   esp_now_peer_info_t peerInfo;
   memset(&peerInfo, 0, sizeof(peerInfo));
   memcpy(peerInfo.peer_addr, PEER_MAC, 6);
-  peerInfo.channel = ESPNOW_CHANNEL;
+  peerInfo.channel = 0;                // Ikuti channel STA yang sudah dikunci ke ESPNOW_CHANNEL
   peerInfo.ifidx = WIFI_IF_STA;
   peerInfo.encrypt = false;
 
@@ -1307,12 +1612,21 @@ void openRadar() {
   }
 
 #if !(defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3)
-  esp_wifi_set_promiscuous(true);
+  wifi_promiscuous_filter_t filt;
+  filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
+  esp_wifi_set_promiscuous_filter(&filt);
   esp_wifi_set_promiscuous_rx_cb(onPromiscuousRx);
+  esp_wifi_set_promiscuous(true);
 #endif
 
   espNowActive = true;
   rxHead = rxTail = 0;
+  espNowTxOk = 0;
+  espNowTxFail = 0;
+  espNowTxErr = 0;
+  espNowRxCount = 0;
+  espNowWrongMacCount = 0;
+  lastRadarDebugLog = 0;
   radarState = RS_SCANNING;
   rssiSampleIdx = 0;
   rssiSampleCount = 0;
@@ -1342,6 +1656,7 @@ void closeRadar() {
     espNowActive = false;
   }
   stopBuzzerNow();
+  WiFi.setAutoReconnect(true);
 
   // Sambungkan kembali WiFi di background bila sebelumnya tersambung
   if (wifiWasConnectedBeforeRadar) {
@@ -1354,6 +1669,27 @@ void closeRadar() {
 
 void updateRadar(int ev) {
   processEspNowPackets();
+
+  unsigned long now = millis();
+  if (now - lastRadarDebugLog >= 1000) {
+    lastRadarDebugLog = now;
+    wifi_second_chan_t secCh = WIFI_SECOND_CHAN_NONE;
+    esp_wifi_get_channel(&radarActiveChannel, &secCh);
+    Serial.printf("[RADAR] ch=%u txOk=%lu txFail=%lu txErr=%lu rx=%lu wrongMac=%lu rssi=%d state=%d\n",
+                  radarActiveChannel,
+                  (unsigned long)espNowTxOk,
+                  (unsigned long)espNowTxFail,
+                  (unsigned long)espNowTxErr,
+                  (unsigned long)espNowRxCount,
+                  (unsigned long)espNowWrongMacCount,
+                  avgRssi,
+                  (int)radarState);
+    if (espNowWrongMacCount > 0) {
+      Serial.printf("[RADAR] Paket JP diterima dari MAC lain: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                    lastWrongMac[0], lastWrongMac[1], lastWrongMac[2],
+                    lastWrongMac[3], lastWrongMac[4], lastWrongMac[5]);
+    }
+  }
 
   switch (radarState) {
     case RS_SCANNING:
@@ -1626,6 +1962,8 @@ void updateGif() {
 // ---------- SETUP & LOOP ----------
 void setup() {
   Serial.begin(115200);
+  Serial.printf("\n[BOOT] %s | TFT %dx%d (CS=%d DC=%d RST=%d SCK=%d MOSI=%d)\n",
+                DEVICE_NAME, SCREEN_W, SCREEN_H, TFT_CS, TFT_DC, TFT_RST, TFT_SCK, TFT_MOSI);
 
   pinMode(BTN_LEFT_PIN, INPUT_PULLUP);
   pinMode(BTN_RIGHT_PIN, INPUT_PULLUP);
@@ -1646,6 +1984,7 @@ void setup() {
   }
 
   gif.begin(LITTLE_ENDIAN_PIXELS);
+  randomSeed(esp_random());
   prefs.begin("wifi", false);
   currentUrlGif1 = prefs.getString("url1", "");
   currentUrlGif2 = prefs.getString("url2", "");
@@ -1653,6 +1992,9 @@ void setup() {
   comboCount = (uint16_t)prefs.getUInt("combos", 0);
 
   WiFi.mode(WIFI_STA);
+#if defined(DEVICE_A)
+  WiFi.setTxPower(C3_TX_POWER);
+#endif
   Serial.printf("%s | MAC: %s\n", DEVICE_NAME, WiFi.macAddress().c_str());
 
   String ssid = prefs.getString("ssid", "");
@@ -1679,6 +2021,7 @@ void loop() {
   int ev = readEvent();
 
   if (ev == EV_BACK && screen != SC_MENU) {
+    if (screen == SC_EYES) closeEyesMode();
     beepBack();
     if (screen == SC_GIF) gif.close();
     if (screen == SC_WIFI) WiFi.scanDelete();
@@ -1702,9 +2045,7 @@ void loop() {
           typed = 0;
           tft.fillScreen(ST77XX_BLACK);
         } else if (menuIndex == 2) {
-          screen = SC_EYES;
-          happyUntil = 0;
-          tft.fillScreen(ST77XX_BLACK);
+          enterEyesMode();
         } else if (menuIndex == 3) {
           openGif();
         } else {
@@ -1733,11 +2074,10 @@ void loop() {
       break;
 
     case SC_EYES:
-      if (ev == EV_TOUCH_TAP || ev == EV_OK) {
-        triggerHappyEyes();
+      if (ev == EV_OK) {
+        setEyeMood(EYE_KAGET, 1500);
       }
       updateEyes();
-      delay(10);
       break;
 
     case SC_GIF:
