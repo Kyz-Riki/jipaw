@@ -1,46 +1,32 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { supabase } from '@/lib/supabase';
 import {
-  Upload,
-  Download,
-  Image as ImageIcon,
-  TriangleAlert,
-  CircleCheck,
-  LoaderCircle,
-  ArrowLeftRight,
-  Film,
-  Maximize2,
-  Palette,
-  RefreshCw,
-  SlidersHorizontal,
-  X,
-  Cpu,
   Check,
+  CircleCheck,
+  Cpu,
+  Image as ImageIcon,
+  LoaderCircle,
+  SlidersHorizontal,
+  TriangleAlert,
+  Upload,
+  X,
 } from 'lucide-react';
 import type { GifMetadata } from '@/lib/gif/decoder';
 import {
   DEFAULT_GIF_OPTIONS,
-  ESP32_SCREEN_PRESETS,
-  PALETTE_COLOR_OPTIONS,
-  formatDuration,
   formatFileSize,
   processGifInBrowser,
   readGifFileMetadata,
-  type FrameLimitMode,
   type GifProcessOptions,
   type GifStats,
   type ProcessedGifResult,
-  type ResizeMode,
 } from '@/lib/gif/processor';
-
-interface GifItem {
-  id: string;
-  file_name: string;
-  public_url: string;
-  slot: number | null;
-}
+import { AdminPinBar } from '@/components/gif-manager/AdminPinBar';
+import { GifComparisonPreview } from '@/components/gif-manager/GifComparisonPreview';
+import { GifUploaderOptions } from '@/components/gif-manager/GifUploaderOptions';
+import { SavedGifGallery } from '@/components/gif-manager/SavedGifGallery';
+import type { FeedbackState, GifItem } from '@/components/gif-manager/types';
 
 interface PreloadedGifCache {
   file: File;
@@ -48,32 +34,7 @@ interface PreloadedGifCache {
   metadata: GifMetadata;
 }
 
-const FRAME_PRESETS = [10, 20, 30, 60] as const;
-const MAX_SIZE_KB_PRESETS = [150, 300, 500, 1024] as const;
-
-const RESIZE_MODE_OPTIONS: Array<{ value: ResizeMode; label: string; desc: string }> = [
-  { value: 'cover', label: 'Cover', desc: 'Crop tengah, penuh tanpa gepeng' },
-  { value: 'contain', label: 'Contain', desc: 'Utuh + warna background' },
-  { value: 'fill', label: 'Fill', desc: 'Stretch pas ke ukuran layar' },
-];
-
-const FRAME_MODE_OPTIONS: Array<{ value: FrameLimitMode; label: string; desc: string }> = [
-  {
-    value: 'downsample',
-    label: 'Downsample',
-    desc: 'Ambil frame merata & sesuaikan delay (Direkomendasikan)',
-  },
-  {
-    value: 'truncate',
-    label: 'Potong (Truncate)',
-    desc: 'Ambil maksimal N frame pertama saja',
-  },
-  {
-    value: 'reject',
-    label: 'Tolak (Reject)',
-    desc: 'Tolak upload jika frame melebihi batas',
-  },
-];
+const PIN_STORAGE_KEY = 'esp32_gif_admin_pin';
 
 export default function Home() {
   const [sourceFile, setSourceFile] = useState<File | null>(null);
@@ -89,43 +50,133 @@ export default function Home() {
 
   const [selectedSlot, setSelectedSlot] = useState<number>(1);
   const [uploading, setUploading] = useState(false);
-  const [uploadFeedback, setUploadFeedback] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
+  const [uploadFeedback, setUploadFeedback] = useState<FeedbackState | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+
   const [gifs, setGifs] = useState<GifItem[]>([]);
+  const [loadingList, setLoadingList] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+  const [galleryFeedback, setGalleryFeedback] = useState<FeedbackState | null>(null);
+  const [busyGifId, setBusyGifId] = useState<string | null>(null);
+
+  const [pinRequired, setPinRequired] = useState(false);
+  const [adminPin, setAdminPin] = useState('');
+  const [pinVerified, setPinVerified] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const preloadedGifRef = useRef<PreloadedGifCache | null>(null);
   const processRunIdRef = useRef(0);
 
+  const getWriteHeaders = useCallback(
+    (extra?: Record<string, string>): HeadersInit => {
+      const headers: Record<string, string> = { ...extra };
+      if (adminPin.trim()) {
+        headers['x-admin-pin'] = adminPin.trim();
+      }
+      return headers;
+    },
+    [adminPin]
+  );
+
   const refreshGifs = useCallback(async () => {
-    const { data } = await supabase
-      .from('gifs')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (data) setGifs(data);
+    setLoadingList(true);
+    setListError(null);
+    try {
+      const res = await fetch('/api/gifs', { cache: 'no-store' });
+      const json = (await res.json()) as { data?: GifItem[]; error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal memuat daftar GIF.');
+      }
+      setGifs(json.data ?? []);
+    } catch (err) {
+      setListError(
+        err instanceof Error ? err.message : 'Terjadi kesalahan saat memuat daftar GIF.'
+      );
+    } finally {
+      setLoadingList(false);
+    }
+  }, []);
+
+  const verifyPinWithServer = useCallback(async (pin: string): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/auth-status', {
+        method: 'POST',
+        headers: { 'x-admin-pin': pin },
+      });
+      if (res.ok) {
+        setAdminPin(pin);
+        setPinVerified(true);
+        if (typeof window !== 'undefined') {
+          window.sessionStorage.setItem(PIN_STORAGE_KEY, pin);
+        }
+        return true;
+      }
+      setPinVerified(false);
+      return false;
+    } catch {
+      return false;
+    }
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    const loadInitial = async () => {
-      const { data } = await supabase
-        .from('gifs')
-        .select('*')
-        .order('created_at', { ascending: false });
-      if (!cancelled && data) {
-        setGifs(data);
+
+    const loadInitialGifs = async () => {
+      try {
+        const res = await fetch('/api/gifs', { cache: 'no-store' });
+        const json = (await res.json()) as { data?: GifItem[]; error?: string };
+        if (cancelled) return;
+        if (!res.ok) {
+          throw new Error(json.error || 'Gagal memuat daftar GIF.');
+        }
+        setGifs(json.data ?? []);
+      } catch (err) {
+        if (!cancelled) {
+          setListError(
+            err instanceof Error
+              ? err.message
+              : 'Terjadi kesalahan saat memuat daftar GIF.'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingList(false);
+        }
       }
     };
-    void loadInitial();
+
+    const checkAuth = async () => {
+      try {
+        const res = await fetch('/api/auth-status', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { pinRequired?: boolean };
+        if (cancelled) return;
+
+        const required = Boolean(data.pinRequired);
+        setPinRequired(required);
+
+        if (required && typeof window !== 'undefined') {
+          const savedPin = window.sessionStorage.getItem(PIN_STORAGE_KEY);
+          if (savedPin) {
+            const valid = await verifyPinWithServer(savedPin);
+            if (!valid && !cancelled) {
+              window.sessionStorage.removeItem(PIN_STORAGE_KEY);
+            }
+          }
+        }
+      } catch {
+        // Biarkan default pinRequired=false bila cek auth gagal sementara
+      }
+    };
+
+    void loadInitialGifs();
+    void checkAuth();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [verifyPinWithServer]);
 
-  // Automatically revoke object URLs whenever they change or on unmount
+  // Revoke object URLs whenever they change or on unmount
   useEffect(() => {
     return () => {
       if (originalPreviewUrl) URL.revokeObjectURL(originalPreviewUrl);
@@ -147,7 +198,6 @@ export default function Home() {
       void (async () => {
         setProcessing(true);
         setProcessError(null);
-        // Yield briefly so the browser paints the processing indicator
         await new Promise<void>((resolve) => setTimeout(resolve, 16));
         if (processRunIdRef.current !== currentRunId) return;
 
@@ -202,13 +252,6 @@ export default function Home() {
     };
   }, [sourceFile, options, reprocessTick]);
 
-  const updateOption = <K extends keyof GifProcessOptions>(
-    key: K,
-    value: GifProcessOptions[K]
-  ) => {
-    setOptions((prev) => ({ ...prev, [key]: value }));
-  };
-
   const clearSelectedFile = () => {
     processRunIdRef.current++;
     preloadedGifRef.current = null;
@@ -254,14 +297,6 @@ export default function Home() {
     handleSelectFile(dropped);
   };
 
-  const handleSwapDimensions = () => {
-    setOptions((prev) => ({
-      ...prev,
-      targetWidth: prev.targetHeight,
-      targetHeight: prev.targetWidth,
-    }));
-  };
-
   const handleDownloadPreview = () => {
     if (!processedResult || !processedPreviewUrl) return;
     const link = document.createElement('a');
@@ -272,9 +307,21 @@ export default function Home() {
     link.remove();
   };
 
+  const handleUnauthorizedResponse = (res: Response, body: { pinRequired?: boolean }) => {
+    if (res.status === 401 || body.pinRequired) {
+      setPinRequired(true);
+      setPinVerified(false);
+    }
+  };
+
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!processedResult || processing || processError || processedResult.exceedsMaxFileSize) {
+    if (
+      !processedResult ||
+      processing ||
+      processError ||
+      processedResult.exceedsMaxFileSize
+    ) {
       return;
     }
 
@@ -286,7 +333,13 @@ export default function Home() {
     formData.append('slot', selectedSlot.toString());
 
     try {
-      const res = await fetch('/api/upload', { method: 'POST', body: formData });
+      const res = await fetch('/api/upload', {
+        method: 'POST',
+        headers: getWriteHeaders(),
+        body: formData,
+      });
+      const json = (await res.json()) as { error?: string; pinRequired?: boolean };
+
       if (res.ok) {
         const uploadedSize = formatFileSize(processedResult.processed.sizeBytes);
         const uploadedDim = `${processedResult.processed.width}×${processedResult.processed.height}px`;
@@ -298,53 +351,119 @@ export default function Home() {
           message: `GIF berhasil diupload ke Slot ${selectedSlot} (${uploadedDim}, ${uploadedFrames} frame, ${uploadedSize}).`,
         });
       } else {
-        const err = (await res.json()) as { error?: string };
+        handleUnauthorizedResponse(res, json);
         setUploadFeedback({
           type: 'error',
-          message: err.error || 'Gagal mengupload GIF ke server.',
+          message: json.error || 'Gagal mengupload GIF ke server.',
         });
       }
     } catch (err) {
       setUploadFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Terjadi kesalahan jaringan saat upload.',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Terjadi kesalahan jaringan saat upload.',
       });
     } finally {
       setUploading(false);
     }
   };
 
-  const assignSlot = async (gifId: string, slot: number) => {
-    const res = await fetch('/api/set-slot', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ gifId, slot }),
-    });
+  const handleAssignSlot = async (gifId: string, slot: 1 | 2 | null) => {
+    setBusyGifId(gifId);
+    setGalleryFeedback(null);
 
-    if (res.ok) {
-      await refreshGifs();
+    try {
+      const res = await fetch('/api/set-slot', {
+        method: 'POST',
+        headers: getWriteHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ gifId, slot }),
+      });
+      const json = (await res.json()) as { error?: string; pinRequired?: boolean };
+
+      if (res.ok) {
+        await refreshGifs();
+        setGalleryFeedback({
+          type: 'success',
+          message:
+            slot === null
+              ? 'Slot GIF berhasil dikosongkan.'
+              : `GIF berhasil dipasang di Slot ${slot}.`,
+        });
+      } else {
+        handleUnauthorizedResponse(res, json);
+        setGalleryFeedback({
+          type: 'error',
+          message: json.error || 'Gagal memperbarui slot GIF.',
+        });
+      }
+    } catch (err) {
+      setGalleryFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Terjadi kesalahan jaringan saat memperbarui slot.',
+      });
+    } finally {
+      setBusyGifId(null);
     }
   };
 
-  const matchedPreset = ESP32_SCREEN_PRESETS.find(
-    (p) => p.width === options.targetWidth && p.height === options.targetHeight
-  );
+  const handleDeleteGif = async (gifId: string) => {
+    setBusyGifId(gifId);
+    setGalleryFeedback(null);
 
-  const sizeDeltaPercent =
-    processedResult && processedResult.original.sizeBytes > 0
-      ? Math.round(
-          ((processedResult.processed.sizeBytes - processedResult.original.sizeBytes) /
-            processedResult.original.sizeBytes) *
-            100
-        )
-      : null;
+    try {
+      const res = await fetch('/api/delete-gif', {
+        method: 'DELETE',
+        headers: getWriteHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ gifId }),
+      });
+      const json = (await res.json()) as { error?: string; pinRequired?: boolean };
+
+      if (res.ok) {
+        await refreshGifs();
+        setGalleryFeedback({
+          type: 'success',
+          message: 'GIF berhasil dihapus dari server dan storage.',
+        });
+      } else {
+        handleUnauthorizedResponse(res, json);
+        setGalleryFeedback({
+          type: 'error',
+          message: json.error || 'Gagal menghapus GIF.',
+        });
+      }
+    } catch (err) {
+      setGalleryFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Terjadi kesalahan jaringan saat menghapus GIF.',
+      });
+    } finally {
+      setBusyGifId(null);
+    }
+  };
+
+  const handleClearPin = () => {
+    setAdminPin('');
+    setPinVerified(false);
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem(PIN_STORAGE_KEY);
+    }
+  };
 
   const canUpload =
     Boolean(processedResult) &&
     !processing &&
     !uploading &&
     !processError &&
-    !processedResult?.exceedsMaxFileSize;
+    !processedResult?.exceedsMaxFileSize &&
+    (!pinRequired || pinVerified);
 
   return (
     <main className="min-h-screen bg-[#1c1917] text-[#e7e5e4] p-4 sm:p-6 max-w-5xl mx-auto">
@@ -364,12 +483,20 @@ export default function Home() {
         </span>
       </header>
 
+      <AdminPinBar
+        pinRequired={pinRequired}
+        adminPin={adminPin}
+        pinVerified={pinVerified}
+        onSavePin={verifyPinWithServer}
+        onClearPin={handleClearPin}
+      />
+
       {/* Upload & Processor Section */}
       <form
         onSubmit={handleUpload}
         className="bg-[#292524] p-5 sm:p-6 rounded-xl border border-[#44403c] mb-8 space-y-6"
       >
-        {/* Step 1: Slot + File Input */}
+        {/* Step 1 & 2: Slot + File Input */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
           <div className="space-y-2">
             <label className="block text-xs font-semibold uppercase tracking-wider text-[#a8a29e]">
@@ -429,7 +556,9 @@ export default function Home() {
                 >
                   <ImageIcon className="w-5 h-5 text-[#d97706] shrink-0" />
                   <span>
-                    Klik untuk pilih file <strong className="text-[#e7e5e4]">.GIF</strong> atau drag &amp; drop ke sini
+                    Klik untuk pilih file{' '}
+                    <strong className="text-[#e7e5e4]">.GIF</strong> atau drag &amp; drop
+                    ke sini
                   </span>
                 </label>
               ) : (
@@ -465,569 +594,22 @@ export default function Home() {
           </div>
         </div>
 
-        {/* Step 2: Client Processing Options */}
-        <div className="border-t border-[#44403c] pt-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-[#a8a29e] flex items-center gap-2">
-              <SlidersHorizontal className="w-3.5 h-3.5 text-[#d97706]" />
-              3. Pengaturan Auto Resize, Frame &amp; Optimasi ESP32
-            </span>
-            <button
-              type="button"
-              onClick={() => setOptions(DEFAULT_GIF_OPTIONS)}
-              className="text-xs text-[#a8a29e] hover:text-[#fef3c7] underline underline-offset-2 cursor-pointer"
-            >
-              Reset Default
-            </button>
-          </div>
+        {/* Step 3: Client Processing Options */}
+        <GifUploaderOptions options={options} onChange={setOptions} />
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {/* Panel A: Auto Resize */}
-            <div className="bg-[#1c1917] border border-[#44403c] rounded-xl p-4 space-y-3.5">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold flex items-center gap-2">
-                  <Maximize2 className="w-4 h-4 text-[#d97706]" />
-                  Auto Resize Layar
-                </span>
-                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={options.enableResize}
-                    onChange={(e) => updateOption('enableResize', e.target.checked)}
-                    className="accent-[#d97706] w-4 h-4 cursor-pointer"
-                  />
-                  <span className="text-[#a8a29e]">Aktif</span>
-                </label>
-              </div>
-
-              <div className={options.enableResize ? 'space-y-3' : 'space-y-3 opacity-45 pointer-events-none'}>
-                {/* Preset Screen Resolutions */}
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-xs text-[#a8a29e]">Preset Layar ESP32:</span>
-                    {!matchedPreset && (
-                      <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#78350f]/60 text-[#fbbf24] font-medium">
-                        Custom
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {ESP32_SCREEN_PRESETS.map((preset) => {
-                      const active = matchedPreset?.id === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          title={preset.desc}
-                          onClick={() =>
-                            setOptions((prev) => ({
-                              ...prev,
-                              targetWidth: preset.width,
-                              targetHeight: preset.height,
-                            }))
-                          }
-                          className={`text-xs px-2 py-1 rounded-md border transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-[#78350f] border-[#d97706] text-[#fef3c7] font-semibold'
-                              : 'bg-[#292524] border-[#44403c] text-[#d6d3d1] hover:border-[#78716c]'
-                          }`}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Custom Pixel Input */}
-                <div>
-                  <span className="block text-xs text-[#a8a29e] mb-1.5">
-                    Custom Piksel (8 – 1024 px):
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <div className="flex-1">
-                      <label className="block text-[11px] text-[#78716c] mb-0.5">Lebar (W)</label>
-                      <input
-                        type="number"
-                        min={8}
-                        max={1024}
-                        value={options.targetWidth === 0 ? '' : options.targetWidth}
-                        onChange={(e) =>
-                          updateOption(
-                            'targetWidth',
-                            e.target.value === '' ? 0 : parseInt(e.target.value, 10) || 0
-                          )
-                        }
-                        className="w-full bg-[#292524] border border-[#44403c] focus:border-[#d97706] focus:outline-none rounded-lg px-2.5 py-1.5 text-sm text-[#e7e5e4]"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleSwapDimensions}
-                      title="Tukar Lebar & Tinggi"
-                      className="mt-4 p-2 rounded-lg bg-[#292524] border border-[#44403c] hover:border-[#d97706] text-[#a8a29e] hover:text-[#fef3c7] cursor-pointer"
-                    >
-                      <ArrowLeftRight className="w-3.5 h-3.5" />
-                    </button>
-                    <div className="flex-1">
-                      <label className="block text-[11px] text-[#78716c] mb-0.5">Tinggi (H)</label>
-                      <input
-                        type="number"
-                        min={8}
-                        max={1024}
-                        value={options.targetHeight === 0 ? '' : options.targetHeight}
-                        onChange={(e) =>
-                          updateOption(
-                            'targetHeight',
-                            e.target.value === '' ? 0 : parseInt(e.target.value, 10) || 0
-                          )
-                        }
-                        className="w-full bg-[#292524] border border-[#44403c] focus:border-[#d97706] focus:outline-none rounded-lg px-2.5 py-1.5 text-sm text-[#e7e5e4]"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Resize Mode */}
-                <div>
-                  <span className="block text-xs text-[#a8a29e] mb-1.5">Mode Resize:</span>
-                  <div className="space-y-1.5">
-                    {RESIZE_MODE_OPTIONS.map((item) => {
-                      const active = options.resizeMode === item.value;
-                      return (
-                        <button
-                          key={item.value}
-                          type="button"
-                          onClick={() => updateOption('resizeMode', item.value)}
-                          className={`w-full text-left px-2.5 py-1.5 rounded-lg border transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-[#78350f]/50 border-[#d97706] text-[#fef3c7]'
-                              : 'bg-[#292524] border-[#44403c] text-[#d6d3d1] hover:border-[#78716c]'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold">{item.label}</div>
-                          <div className="text-[11px] text-[#a8a29e]">{item.desc}</div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Background Color */}
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <div>
-                    <span className="block text-xs text-[#a8a29e]">Background Layar:</span>
-                    <span className="text-[11px] text-[#78716c]">Untuk Contain &amp; GIF transparan</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => updateOption('backgroundColor', '#000000')}
-                      title="Hitam (#000000)"
-                      className="w-5 h-5 rounded border border-[#57534e] bg-black cursor-pointer"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => updateOption('backgroundColor', '#ffffff')}
-                      title="Putih (#ffffff)"
-                      className="w-5 h-5 rounded border border-[#57534e] bg-white cursor-pointer"
-                    />
-                    <input
-                      type="color"
-                      value={options.backgroundColor}
-                      onChange={(e) => updateOption('backgroundColor', e.target.value)}
-                      className="w-8 h-7 rounded bg-transparent border border-[#44403c] cursor-pointer"
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Panel B: Frame Limiting */}
-            <div className="bg-[#1c1917] border border-[#44403c] rounded-xl p-4 space-y-3.5">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold flex items-center gap-2">
-                  <Film className="w-4 h-4 text-[#d97706]" />
-                  Pembatasan Frame
-                </span>
-                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={options.enableFrameLimit}
-                    onChange={(e) => updateOption('enableFrameLimit', e.target.checked)}
-                    className="accent-[#d97706] w-4 h-4 cursor-pointer"
-                  />
-                  <span className="text-[#a8a29e]">Aktif</span>
-                </label>
-              </div>
-
-              <div className={options.enableFrameLimit ? 'space-y-3' : 'space-y-3 opacity-45 pointer-events-none'}>
-                <div>
-                  <label className="block text-xs text-[#a8a29e] mb-1.5">
-                    Maksimal Frame (1 – 500):
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={options.maxFrames === 0 ? '' : options.maxFrames}
-                    onChange={(e) =>
-                      updateOption(
-                        'maxFrames',
-                        e.target.value === '' ? 0 : parseInt(e.target.value, 10) || 0
-                      )
-                    }
-                    className="w-full bg-[#292524] border border-[#44403c] focus:border-[#d97706] focus:outline-none rounded-lg px-2.5 py-1.5 text-sm text-[#e7e5e4]"
-                  />
-                  <div className="flex flex-wrap gap-1.5 mt-2">
-                    {FRAME_PRESETS.map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        onClick={() => updateOption('maxFrames', n)}
-                        className={`text-xs px-2 py-0.5 rounded border transition-colors cursor-pointer ${
-                          options.maxFrames === n
-                            ? 'bg-[#78350f] border-[#d97706] text-[#fef3c7] font-semibold'
-                            : 'bg-[#292524] border-[#44403c] text-[#a8a29e] hover:border-[#78716c]'
-                        }`}
-                      >
-                        {n} frame
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <span className="block text-xs text-[#a8a29e] mb-1.5">
-                    Cara Pembatasan Frame:
-                  </span>
-                  <div className="space-y-1.5">
-                    {FRAME_MODE_OPTIONS.map((item) => {
-                      const active = options.frameLimitMode === item.value;
-                      return (
-                        <button
-                          key={item.value}
-                          type="button"
-                          onClick={() => updateOption('frameLimitMode', item.value)}
-                          className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-[#78350f]/50 border-[#d97706] text-[#fef3c7]'
-                              : 'bg-[#292524] border-[#44403c] text-[#d6d3d1] hover:border-[#78716c]'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold">{item.label}</div>
-                          <div className="text-[11px] text-[#a8a29e] leading-snug mt-0.5">
-                            {item.desc}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Panel C: ESP32 Optimization */}
-            <div className="bg-[#1c1917] border border-[#44403c] rounded-xl p-4 space-y-4">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold flex items-center gap-2">
-                  <Palette className="w-4 h-4 text-[#d97706]" />
-                  Optimasi ESP32
-                </span>
-              </div>
-
-              {/* Palette Color Reduction */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs text-[#a8a29e]">Kompresi Warna (Palette):</span>
-                  <span className="text-xs font-semibold text-[#fbbf24]">
-                    {options.maxColors} warna
-                  </span>
-                </div>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {PALETTE_COLOR_OPTIONS.map((c) => {
-                    const active = options.maxColors === c;
-                    return (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => updateOption('maxColors', c)}
-                        className={`text-xs py-1.5 rounded-md border transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#78350f] border-[#d97706] text-[#fef3c7] font-semibold'
-                            : 'bg-[#292524] border-[#44403c] text-[#d6d3d1] hover:border-[#78716c]'
-                        }`}
-                      >
-                        {c}
-                      </button>
-                    );
-                  })}
-                </div>
-                <p className="text-[11px] text-[#78716c] mt-1">
-                  Warna lebih sedikit (32–64) menghasilkan ukuran GIF jauh lebih ringan untuk ESP32.
-                </p>
-              </div>
-
-              {/* Floyd-Steinberg Dithering */}
-              <div className="flex items-start justify-between gap-3 p-2.5 rounded-lg bg-[#292524] border border-[#44403c]">
-                <div>
-                  <span className="block text-xs font-semibold text-[#e7e5e4]">
-                    Dithering (Floyd-Steinberg)
-                  </span>
-                  <span className="block text-[11px] text-[#a8a29e] mt-0.5">
-                    Haluskan gradasi warna. Matikan untuk ukuran file paling kecil.
-                  </span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={options.dither}
-                  onChange={(e) => updateOption('dither', e.target.checked)}
-                  className="accent-[#d97706] w-4 h-4 mt-0.5 shrink-0 cursor-pointer"
-                />
-              </div>
-
-              {/* Max File Size Guard */}
-              <div className="space-y-2 pt-1 border-t border-[#292524]">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-[#e7e5e4]">
-                    Batas Ukuran File (KB)
-                  </span>
-                  <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={options.enableMaxFileSize}
-                      onChange={(e) => updateOption('enableMaxFileSize', e.target.checked)}
-                      className="accent-[#d97706] w-4 h-4 cursor-pointer"
-                    />
-                    <span className="text-[#a8a29e]">Aktif</span>
-                  </label>
-                </div>
-
-                <div className={options.enableMaxFileSize ? 'space-y-2' : 'space-y-2 opacity-45 pointer-events-none'}>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={10}
-                      max={10240}
-                      value={options.maxFileSizeKb === 0 ? '' : options.maxFileSizeKb}
-                      onChange={(e) =>
-                        updateOption(
-                          'maxFileSizeKb',
-                          e.target.value === '' ? 0 : parseInt(e.target.value, 10) || 0
-                        )
-                      }
-                      className="w-full bg-[#292524] border border-[#44403c] focus:border-[#d97706] focus:outline-none rounded-lg px-2.5 py-1.5 text-sm text-[#e7e5e4]"
-                    />
-                    <span className="text-xs text-[#a8a29e] shrink-0">KB</span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {MAX_SIZE_KB_PRESETS.map((kb) => (
-                      <button
-                        key={kb}
-                        type="button"
-                        onClick={() => updateOption('maxFileSizeKb', kb)}
-                        className={`text-xs px-2 py-0.5 rounded border transition-colors cursor-pointer ${
-                          options.maxFileSizeKb === kb
-                            ? 'bg-[#78350f] border-[#d97706] text-[#fef3c7] font-semibold'
-                            : 'bg-[#292524] border-[#44403c] text-[#a8a29e] hover:border-[#78716c]'
-                        }`}
-                      >
-                        {kb >= 1024 ? `${kb / 1024} MB` : `${kb} KB`}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Step 3: Live Preview & Comparison */}
-        {(sourceFile || processError) && (
-          <div className="border-t border-[#44403c] pt-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-[#a8a29e]">
-                4. Preview &amp; Perbandingan Hasil
-              </span>
-              {sourceFile && (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setReprocessTick((t) => t + 1)}
-                    disabled={processing}
-                    className="inline-flex items-center gap-1.5 text-xs bg-[#1c1917] hover:bg-[#44403c] border border-[#44403c] px-2.5 py-1.5 rounded-lg text-[#d6d3d1] disabled:opacity-50 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${processing ? 'animate-spin' : ''}`} />
-                    Proses Ulang
-                  </button>
-                  {processedResult && processedPreviewUrl && (
-                    <button
-                      type="button"
-                      onClick={handleDownloadPreview}
-                      className="inline-flex items-center gap-1.5 text-xs bg-[#1c1917] hover:bg-[#44403c] border border-[#44403c] px-2.5 py-1.5 rounded-lg text-[#fef3c7] cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Download Preview
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {processing && (
-              <div className="flex items-center gap-2.5 text-sm bg-[#1c1917] border border-[#44403c] text-[#fbbf24] px-4 py-3 rounded-lg">
-                <LoaderCircle className="w-4 h-4 animate-spin shrink-0" />
-                <span>Memproses GIF di perangkat Anda (decode, resize, quantize &amp; encode)...</span>
-              </div>
-            )}
-
-            {processError && (
-              <div className="flex items-start gap-2.5 text-sm bg-red-950/50 border border-red-700/60 text-red-200 px-4 py-3 rounded-lg">
-                <TriangleAlert className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                <span>{processError}</span>
-              </div>
-            )}
-
-            {processedResult?.exceedsMaxFileSize && !processing && (
-              <div className="flex items-start gap-2.5 text-sm bg-amber-950/60 border border-amber-600/70 text-amber-200 px-4 py-3 rounded-lg">
-                <TriangleAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                <span>
-                  Ukuran hasil ({formatFileSize(processedResult.processed.sizeBytes)}) masih melebihi batas{' '}
-                  <strong>{options.maxFileSizeKb} KB</strong>. Turunkan resolusi, maksimal frame, atau jumlah warna (misal 32/64 warna), atau naikkan batas ukuran file.
-                </span>
-              </div>
-            )}
-
-            {sourceFile && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Original Card */}
-                <div className="bg-[#1c1917] border border-[#44403c] rounded-xl p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold uppercase text-[#a8a29e]">
-                      GIF Asli (Original)
-                    </span>
-                    <span className="text-xs text-[#a8a29e]">
-                      {formatFileSize(sourceFile.size)}
-                    </span>
-                  </div>
-
-                  <div className="h-44 rounded-lg bg-[#0c0a09] border border-[#292524] flex items-center justify-center overflow-hidden p-2">
-                    {originalPreviewUrl ? (
-                      <img
-                        src={originalPreviewUrl}
-                        alt="Original GIF Preview"
-                        className="max-h-full max-w-full object-contain rounded"
-                      />
-                    ) : (
-                      <span className="text-xs text-[#78716c]">Memuat preview...</span>
-                    )}
-                  </div>
-
-                  {originalMetadata && (
-                    <div className="grid grid-cols-3 gap-2 text-center text-xs">
-                      <div className="bg-[#292524] rounded-lg p-2">
-                        <div className="text-[#78716c]">Resolusi</div>
-                        <div className="font-semibold text-[#e7e5e4]">
-                          {originalMetadata.width}×{originalMetadata.height}
-                        </div>
-                      </div>
-                      <div className="bg-[#292524] rounded-lg p-2">
-                        <div className="text-[#78716c]">Frame</div>
-                        <div className="font-semibold text-[#e7e5e4]">
-                          {originalMetadata.frameCount}
-                        </div>
-                      </div>
-                      <div className="bg-[#292524] rounded-lg p-2">
-                        <div className="text-[#78716c]">Durasi</div>
-                        <div className="font-semibold text-[#e7e5e4]">
-                          {formatDuration(originalMetadata.durationMs)}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Processed Card */}
-                <div className="bg-[#1c1917] border border-[#44403c] rounded-xl p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold uppercase text-[#fbbf24] flex items-center gap-1.5">
-                      {processedResult && !processing && !processedResult.exceedsMaxFileSize && (
-                        <CircleCheck className="w-3.5 h-3.5 text-emerald-400" />
-                      )}
-                      Hasil ESP32 (Siap Upload)
-                    </span>
-                    {processedResult && (
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold text-[#e7e5e4]">
-                          {formatFileSize(processedResult.processed.sizeBytes)}
-                        </span>
-                        {sizeDeltaPercent !== null && (
-                          <span
-                            className={`text-[11px] font-bold px-1.5 py-0.5 rounded ${
-                              sizeDeltaPercent <= 0
-                                ? 'bg-emerald-900/60 text-emerald-300'
-                                : 'bg-amber-900/60 text-amber-300'
-                            }`}
-                          >
-                            {sizeDeltaPercent > 0 ? `+${sizeDeltaPercent}%` : `${sizeDeltaPercent}%`}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="h-44 rounded-lg bg-[#0c0a09] border border-[#292524] flex items-center justify-center overflow-hidden p-2">
-                    {processing ? (
-                      <LoaderCircle className="w-7 h-7 text-[#d97706] animate-spin" />
-                    ) : processedPreviewUrl ? (
-                      <img
-                        src={processedPreviewUrl}
-                        alt="Processed ESP32 GIF Preview"
-                        className="max-h-full max-w-full object-contain rounded border border-[#44403c]/60"
-                      />
-                    ) : (
-                      <span className="text-xs text-[#78716c] text-center px-4">
-                        {processError
-                          ? 'Preview tidak tersedia karena validasi gagal.'
-                          : 'Hasil preview akan muncul di sini.'}
-                      </span>
-                    )}
-                  </div>
-
-                  {processedResult && (
-                    <div className="space-y-1.5">
-                      <div className="grid grid-cols-3 gap-2 text-center text-xs">
-                        <div className="bg-[#292524] rounded-lg p-2">
-                          <div className="text-[#78716c]">Resolusi</div>
-                          <div className="font-semibold text-[#fef3c7]">
-                            {processedResult.processed.width}×{processedResult.processed.height}
-                          </div>
-                        </div>
-                        <div className="bg-[#292524] rounded-lg p-2">
-                          <div className="text-[#78716c]">Frame</div>
-                          <div className="font-semibold text-[#fef3c7]">
-                            {processedResult.processed.frameCount}
-                          </div>
-                        </div>
-                        <div className="bg-[#292524] rounded-lg p-2">
-                          <div className="text-[#78716c]">Durasi</div>
-                          <div className="font-semibold text-[#fef3c7]">
-                            {formatDuration(processedResult.processed.durationMs)}
-                          </div>
-                        </div>
-                      </div>
-                      <p className="text-[11px] text-[#78716c] text-right">
-                        {processedResult.passthrough
-                          ? 'File asli langsung dipakai (sudah sesuai opsi)'
-                          : `Selesai diproses di browser dalam ${processedResult.processingTimeMs} ms`}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
+        {/* Step 4: Live Preview & Comparison */}
+        <GifComparisonPreview
+          sourceFile={sourceFile}
+          originalPreviewUrl={originalPreviewUrl}
+          originalMetadata={originalMetadata}
+          processing={processing}
+          processError={processError}
+          processedResult={processedResult}
+          processedPreviewUrl={processedPreviewUrl}
+          maxFileSizeKb={options.maxFileSizeKb}
+          onReprocess={() => setReprocessTick((t) => t + 1)}
+          onDownloadPreview={handleDownloadPreview}
+        />
 
         {/* Upload Feedback */}
         {uploadFeedback && (
@@ -1050,8 +632,16 @@ export default function Home() {
         {/* Submit Row */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2 border-t border-[#44403c]">
           <p className="text-xs text-[#a8a29e]">
-            File hasil resize &amp; pembatasan frame akan diupload ke{' '}
-            <strong className="text-[#fef3c7]">Slot GIF {selectedSlot}</strong>.
+            {pinRequired && !pinVerified ? (
+              <span className="text-[#fbbf24]">
+                Masukkan Admin PIN di bagian atas terlebih dahulu untuk mengupload.
+              </span>
+            ) : (
+              <>
+                File hasil resize &amp; pembatasan frame akan diupload ke{' '}
+                <strong className="text-[#fef3c7]">Slot GIF {selectedSlot}</strong>.
+              </>
+            )}
           </p>
           <button
             type="submit"
@@ -1075,50 +665,17 @@ export default function Home() {
         </div>
       </form>
 
-      {/* GIF Cards */}
-      <section className="space-y-3">
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-[#a8a29e]">
-          Daftar GIF Tersimpan ({gifs.length})
-        </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {gifs.map((gif) => (
-            <div
-              key={gif.id}
-              className="bg-[#292524] border border-[#44403c] p-4 rounded-xl flex gap-4 items-center"
-            >
-              <img
-                src={gif.public_url}
-                alt={gif.file_name}
-                className="w-20 h-20 object-contain bg-[#1c1917] rounded-lg shrink-0"
-              />
-              <div className="flex-1 min-w-0 space-y-2">
-                <p className="text-xs text-[#a8a29e] truncate">{gif.file_name}</p>
-                {gif.slot && (
-                  <span className="inline-block bg-[#d97706] text-black text-xs px-2 py-0.5 rounded font-bold">
-                    Aktif di GIF {gif.slot}
-                  </span>
-                )}
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => assignSlot(gif.id, 1)}
-                    className="text-xs bg-[#44403c] hover:bg-[#57534e] px-2.5 py-1 rounded cursor-pointer"
-                  >
-                    Set GIF 1
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => assignSlot(gif.id, 2)}
-                    className="text-xs bg-[#44403c] hover:bg-[#57534e] px-2.5 py-1 rounded cursor-pointer"
-                  >
-                    Set GIF 2
-                  </button>
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
+      {/* Saved GIF Gallery */}
+      <SavedGifGallery
+        gifs={gifs}
+        loadingList={loadingList}
+        listError={listError}
+        actionFeedback={galleryFeedback}
+        busyGifId={busyGifId}
+        onRefresh={() => void refreshGifs()}
+        onAssignSlot={handleAssignSlot}
+        onDeleteGif={handleDeleteGif}
+      />
     </main>
   );
 }
