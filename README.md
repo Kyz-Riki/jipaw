@@ -13,10 +13,14 @@ Aplikasi web **Next.js + Supabase** dan firmware **ESP32 (Arduino)** untuk mempr
 - **Proteksi Opsional (`ADMIN_PIN`)**: Jika environment variable `ADMIN_PIN` diset, seluruh endpoint tulis (`upload`, `set-slot`, `delete-gif`) otomatis dilindungi PIN.
 
 ### Firmware ESP32 ([`kode-esp32/main.ino`](kode-esp32/main.ino))
-- Mendukung konfigurasi **Device A (ESP32-C3 Super Mini)** dan **Device B (ESP32 DevKit V1)** sesuai [`spesifikasidevice.md`](spesifikasidevice.md) lewat macro `#define DEVICE_A` / `#define DEVICE_B`.
-- Menu geser anti-flicker: **WiFi** (scan & input password + simpan di NVS), **Ucapan**, **Idle Mata** (dengan reaksi senang saat sensor sentuh disentuh), dan **GIF** (sinkronisasi 2 slot dari server ke LittleFS).
-- Optimasi RAM dengan alokasi `GFXcanvas16` dinamis (dibebaskan otomatis saat TLS download & playback GIF agar aman di ESP32-C3).
-- Feedback suara passive buzzer via transistor NPN dan dukungan sensor sentuh TTP223.
+- Mendukung konfigurasi **Device A (ESP32-C3 Super Mini — Initiator / Sisi Kiri)** dan **Device B (ESP32 DevKit V1 — Responder / Sisi Kanan)** sesuai [`spesifikasidevice.md`](spesifikasidevice.md) lewat macro `#define DEVICE_A` / `#define DEVICE_B`.
+- 5 menu geser anti-flicker: **WiFi**, **Ucapan**, **Idle Mata** (dengan reaksi senang saat sensor sentuh disentuh), **GIF** (sinkronisasi 2 slot ke LittleFS), dan **Radar (ESP-NOW)**.
+- **Fitur ESP-NOW (Menu `Radar`)** — bekerja 100% offline pada Channel 1:
+  - **Radar Proximity**: animasi sonar melingkar + bar kekuatan sinyal RSSI + *beep* buzzer yang makin cepat saat kedua device didekatkan.
+  - **Event Pertemuan (*Reunion*)**: otomatis aktif saat kedua device sangat dekat (`RSSI >= -52 dBm`), menampilkan mata berbinar yang saling menatap ke arah device sebelah, **duet melodi buzzer bersahutan** (A → B → A → B), serta penghitung *streak* & level persahabatan permanen (`Ketemuan ke-X • Lv.Y`).
+  - **Animasi Lintas Layar (*Cross-Screen Handoff*)**: saat terhubung, tap Touch untuk melempar objek (**Hati / Bintang / Kilat**, ganti dengan tombol Kiri/Kanan) menyeberang dari tepi layar satu ke tepi layar lainnya.
+  - **Ritual Sentuh Bareng (*Co-op Touch Combo*)**: jika kedua user menyentuh sensor TTP223 dalam jeda ≤ 1,5 detik, muncul animasi **Kembang Api Co-op Combo** + melodi fanfare serentak di kedua layar.
+- Optimasi RAM dengan alokasi `GFXcanvas16` dinamis (dibebaskan otomatis saat TLS download & playback GIF agar aman di ESP32-C3) dan kompatibel dengan ESP32 Arduino Core 2.x maupun 3.x.
 
 ---
 
@@ -97,7 +101,8 @@ Buka [http://localhost:3000](http://localhost:3000).
 5. Rujuk detail pinout lengkap pada [`spesifikasidevice.md`](spesifikasidevice.md).
 
 ### Kontrol Navigasi di Perangkat
-- **BTN1 / BTN2**: Geser kiri / kanan (tahan untuk auto-repeat).
+- **BTN1 / BTN2**: Geser kiri / kanan (tahan untuk auto-repeat). Di mode **Radar (Terhubung)** dipakai untuk memilih objek lempar (`Hati` / `Bintang` / `Kilat`).
 - **Touch Sensor (TTP223)** & **PB3 (Device B)**:
-  - **Tap singkat**: OK / pilih menu / sinkronisasi ulang di halaman GIF / ekspresi senang di Idle Mata.
+  - **Tap singkat**: OK / pilih menu / sinkronisasi ulang di halaman GIF / ekspresi senang di Idle Mata / lempar objek lintas layar & **Co-op Combo** di mode Radar.
   - **Tahan ≥ 0,7 detik**: Kembali ke Menu Utama *(cadangan di Device A: tahan BTN1 + BTN2 bersamaan)*.
+- **Kalibrasi Jarak Radar**: Jika trigger kedekatan terlalu jauh/dekat, ubah konstanta `#define RSSI_NEAR_THRESHOLD -52` di baris atas `main.ino` (makin besar / mendekati `0`, jarak harus makin rapat).

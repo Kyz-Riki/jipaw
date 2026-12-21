@@ -1,15 +1,23 @@
-// ESP32 GIF Display Firmware — Mendukung Device A (ESP32-C3) & Device B (ESP32 DevKit V1)
-// Mengikuti pinout & spesifikasi di spesifikasidevice.md
-// Library:
+// ESP32 GIF & ESP-NOW Companion Firmware
+// Mendukung Device A (ESP32-C3 Super Mini) & Device B (ESP32 DevKit V1)
+// Mengikuti pinout, MAC peer, & spesifikasi di spesifikasidevice.md
+//
+// Library yang dibutuhkan:
 // - Adafruit GFX Library
 // - Adafruit ST7735 and ST7789 Library
 // - AnimatedGIF (bitbank2)
 // - ArduinoJson (v6 atau v7)
-// - LittleFS & Preferences (bawaan ESP32 Arduino Core)
+// - LittleFS, Preferences, WiFi, esp_now, esp_wifi (bawaan ESP32 Arduino Core 2.x / 3.x)
 
 #include <new>
+#include <math.h>
 #include <SPI.h>
 #include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#if __has_include(<esp_arduino_version.h>)
+  #include <esp_arduino_version.h>
+#endif
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
@@ -22,8 +30,8 @@
 // ============================================================
 // PILIH PERANGKAT TARGET (aktifkan SALAH SATU saja)
 // ============================================================
-#define DEVICE_A   // ESP32-C3 Super Mini + TFT 1.3" ST7789 240x240 (tanpa CS)
-// #define DEVICE_B // ESP32 DevKit V1 + TFT 1.69" ST7789 240x280 (dengan CS)
+#define DEVICE_A   // ESP32-C3 Super Mini + TFT 1.3" ST7789 240x240 (Initiator / Sisi Kiri)
+// #define DEVICE_B // ESP32 DevKit V1 + TFT 1.69" ST7789 240x280 (Responder / Sisi Kanan)
 
 #if defined(DEVICE_A) && defined(DEVICE_B)
   #error "Aktifkan hanya salah satu: DEVICE_A atau DEVICE_B!"
@@ -34,10 +42,19 @@
 // ---------- URL API SERVER NEXT.JS ----------
 const char* API_URL = "https://jipaw.vercel.app/api/get-gifs";
 
+// ---------- SETELAN PROXIMITY ESP-NOW ----------
+// Semakin besar angka (mendekati 0), semakin dekat jarak yang dibutuhkan.
+// Umumnya: -42 dBm (~5-10 cm), -52 dBm (~20-35 cm), -62 dBm (~1 meter).
+#define ESPNOW_CHANNEL        1
+#define RSSI_NEAR_THRESHOLD   -52
+#define COOP_TOUCH_WINDOW_MS  1500
+#define PEER_LOST_TIMEOUT_MS  6000
+
 // ---------- KONFIGURASI HARDWARE PER PERANGKAT ----------
 #if defined(DEVICE_A)
   // Device A: ESP32-C3 Super Mini (hindari GPIO2, 8, 9, 20, 21)
   #define DEVICE_NAME   "Device A (C3)"
+  #define IS_INITIATOR  true
   #define SCREEN_W      240
   #define SCREEN_H      240
   #define TFT_ROT       2
@@ -50,12 +67,16 @@ const char* API_URL = "https://jipaw.vercel.app/api/get-gifs";
 
   #define BTN_LEFT_PIN  0     // BTN1 (INPUT_PULLUP)
   #define BTN_RIGHT_PIN 1     // BTN2 (INPUT_PULLUP)
-  #define BTN_OK_PIN    -1    // Tidak ada tombol ke-3 -> pakai Touch (tap=OK, tahan=BACK)
+  #define BTN_OK_PIN    -1    // Pakai Touch (tap=OK, tahan=BACK)
   #define TOUCH_PIN     3     // TTP223 aktif HIGH
   #define BUZZER_PIN    10    // Basis NPN lewat resistor 1k
+
+  // Peer MAC: Device B (30:76:f5:f0:5a:e0)
+  const uint8_t PEER_MAC[6] = {0x30, 0x76, 0xF5, 0xF0, 0x5A, 0xE0};
 #elif defined(DEVICE_B)
   // Device B: ESP32 DevKit V1 (mengikuti skema EasyEDA)
   #define DEVICE_NAME   "Device B (DevKit)"
+  #define IS_INITIATOR  false
   #define SCREEN_W      240
   #define SCREEN_H      280
   #define TFT_ROT       2
@@ -71,6 +92,9 @@ const char* API_URL = "https://jipaw.vercel.app/api/get-gifs";
   #define BTN_OK_PIN    27    // PB3 (INPUT_PULLUP: tap=OK, tahan=BACK)
   #define TOUCH_PIN     33    // TTP223 aktif HIGH (tap=OK/interaksi, tahan=BACK)
   #define BUZZER_PIN    13    // Basis 2N2222 lewat R1 1K
+
+  // Peer MAC: Device A (e0:72:a1:22:64:2c)
+  const uint8_t PEER_MAC[6] = {0xE0, 0x72, 0xA1, 0x22, 0x64, 0x2C};
 #endif
 
 // Offset vertikal agar UI 240x240 tetap simetris di layar 240x280
@@ -83,7 +107,7 @@ AnimatedGIF gif;
 File gifFile;
 
 enum { EV_NONE, EV_LEFT, EV_RIGHT, EV_OK, EV_BACK, EV_TOUCH_TAP };
-enum { SC_MENU, SC_WIFI, SC_PASS, SC_WORDS, SC_EYES, SC_GIF };
+enum { SC_MENU, SC_WIFI, SC_PASS, SC_WORDS, SC_EYES, SC_GIF, SC_RADAR };
 int screen = SC_MENU;
 
 // ---------- MANAJEMEN MEMORI CANVAS (HEMAT RAM ESP32-C3) ----------
@@ -139,6 +163,14 @@ void beepBack()    { playToneBlocking(1100, 40, 15); playToneBlocking(750, 55, 0
 void beepError()   { playToneBlocking(450, 90, 40);  playToneBlocking(360, 120, 0); }
 void beepHappy()   { playToneBlocking(1318, 45, 15); playToneBlocking(1568, 45, 15); playToneBlocking(2093, 75, 0); }
 void beepBoot()    { playToneBlocking(880, 50, 15);  playToneBlocking(1175, 50, 15); playToneBlocking(1760, 80, 0); }
+void beepWhoosh()  { playToneBlocking(700, 30, 5);   playToneBlocking(1050, 30, 5);  playToneBlocking(1500, 35, 0); }
+void beepCatch()   { playToneBlocking(1480, 40, 15); playToneBlocking(1975, 65, 0); }
+void beepFanfare() {
+  playToneBlocking(1047, 65, 15);
+  playToneBlocking(1319, 65, 15);
+  playToneBlocking(1568, 65, 15);
+  playToneBlocking(2093, 140, 0);
+}
 
 // ---------- INPUT: TOMBOL + SENSOR SENTUH (TTP223) ----------
 int readEvent() {
@@ -181,7 +213,6 @@ int readEvent() {
         okLongSent = true;
         return EV_BACK;
       }
-      // Auto-repeat kiri/kanan hanya jika tidak sedang menahan combo kiri+kanan
       if (i < 2 && !(stable[0] && stable[1]) &&
           now - pressed[i] > 500 && now - repeated[i] > 120) {
         repeated[i] = now;
@@ -214,12 +245,12 @@ int readEvent() {
       touchPressed = now;
       touchLongSent = false;
     } else if (!touchLongSent) {
-      return EV_TOUCH_TAP;             // Tap singkat: OK atau interaksi mata
+      return EV_TOUCH_TAP;
     }
   }
   if (touchStable && !touchLongSent && now - touchPressed > 700) {
     touchLongSent = true;
-    return EV_BACK;                    // Tahan >= 700ms: kembali ke menu
+    return EV_BACK;
   }
 
   return EV_NONE;
@@ -260,9 +291,12 @@ void bootAnimation() {
   }
 }
 
-// ---------- MENU UTAMA (geser) ----------
-const char *MENU[4] = {"WiFi", "Ucapan", "Idle Mata", "GIF"};
-const uint16_t MENU_COLOR[4] = {ST77XX_BLUE, ST77XX_MAGENTA, ST77XX_CYAN, ST77XX_ORANGE};
+// ---------- MENU UTAMA (5 menu geser) ----------
+const int MENU_COUNT = 5;
+const char *MENU[MENU_COUNT] = {"WiFi", "Ucapan", "Idle Mata", "GIF", "Radar"};
+const uint16_t MENU_COLOR[MENU_COUNT] = {
+  ST77XX_BLUE, ST77XX_MAGENTA, ST77XX_CYAN, ST77XX_ORANGE, ST77XX_GREEN
+};
 int menuIndex = 0;
 
 void drawCard(Adafruit_GFX &g, int i, int offset, int baseY) {
@@ -276,8 +310,8 @@ void drawCard(Adafruit_GFX &g, int i, int offset, int baseY) {
 
 void drawMenuFooter() {
   tft.fillRect(0, UI_Y + 190, SCREEN_W, SCREEN_H - (UI_Y + 190), ST77XX_BLACK);
-  for (int i = 0; i < 4; i++)
-    tft.fillCircle(90 + i * 20, UI_Y + 200, i == menuIndex ? 6 : 3, ST77XX_WHITE);
+  for (int i = 0; i < MENU_COUNT; i++)
+    tft.fillCircle(70 + i * 25, UI_Y + 200, i == menuIndex ? 6 : 3, ST77XX_WHITE);
   centerText(tft, WiFi.status() == WL_CONNECTED ? "WiFi: tersambung" : "WiFi: belum", UI_Y + 216, 1, ST77XX_WHITE);
   centerText(tft, BTN_OK_PIN >= 0 ? "OK/Touch: pilih" : "Touch: OK | Tahan: Back", UI_Y + 229, 1, ST77XX_YELLOW);
 }
@@ -299,7 +333,7 @@ void showMenu() {
 
 void slideMenu(int dir) {   // dir: +1 kanan, -1 kiri
   int old = menuIndex;
-  menuIndex = (menuIndex + dir + 4) % 4;
+  menuIndex = (menuIndex + dir + MENU_COUNT) % MENU_COUNT;
   beepClick();
   if (ensureCanvas()) {
     for (int s = 40; s <= SCREEN_W; s += 40) {
@@ -333,9 +367,10 @@ void drawWifiList() {
 }
 
 void openWifi() {
-  releaseCanvas();                     // Bebaskan RAM saat scan WiFi
+  releaseCanvas();
   message("Mencari", "WiFi terdekat...", ST77XX_CYAN);
   WiFi.mode(WIFI_STA);
+  Serial.printf("%s | MAC: %s\n", DEVICE_NAME, WiFi.macAddress().c_str());
   if (WiFi.status() != WL_CONNECTED) WiFi.disconnect();
   delay(100);
   netCount = WiFi.scanNetworks();
@@ -395,7 +430,7 @@ void drawPassword() {
 void chooseNetwork() {
   chosenSsid = WiFi.SSID(netIndex);
   bool isOpen = (WiFi.encryptionType(netIndex) == WIFI_AUTH_OPEN);
-  WiFi.scanDelete();                   // Bebaskan memori daftar scan WiFi
+  WiFi.scanDelete();
 
   if (isOpen) {
     connectWifi(chosenSsid, "");
@@ -492,7 +527,6 @@ void renderEyesTo(Adafruit_GFX &g, int baseY) {
   g.fillScreen(ST77XX_BLACK);
 
   if (now < happyUntil) {
-    // Ekspresi mata senang (^ ^) saat sensor sentuh disentuh
     int lx = 70 + (int)(eyeX * 0.3f);
     int rx = 170 + (int)(eyeX * 0.3f);
     int cy = baseY + 65;
@@ -500,7 +534,6 @@ void renderEyesTo(Adafruit_GFX &g, int baseY) {
     g.fillCircle(lx, cy + 16, 30, ST77XX_BLACK);
     g.fillCircle(rx, cy, 32, ST77XX_CYAN);
     g.fillCircle(rx, cy + 16, 30, ST77XX_BLACK);
-    // Pipi merona kecil
     g.fillCircle(lx - 26, cy + 14, 7, ST77XX_MAGENTA);
     g.fillCircle(rx + 26, cy + 14, 7, ST77XX_MAGENTA);
     return;
@@ -536,6 +569,815 @@ void updateEyes() {
   } else {
     tft.fillRect(0, UI_Y + 60, SCREEN_W, 120, ST77XX_BLACK);
     renderEyesTo(tft, UI_Y + 60);
+  }
+}
+
+// ============================================================
+// FITUR ESP-NOW: RADAR PROXIMITY + REUNION + LINTAS LAYAR + CO-OP COMBO
+// ============================================================
+#define ESPNOW_MAGIC 0x4A50  // "JP"
+
+enum EspPacketType : uint8_t {
+  PKT_PING         = 1,
+  PKT_MEET_START   = 2,
+  PKT_DUET_STEP    = 3,
+  PKT_THROW_ARRIVE = 4,
+  PKT_TOUCH_SYNC   = 5,
+  PKT_COOP_FIRE    = 6,
+  PKT_BYE          = 7
+};
+
+struct __attribute__((packed)) EspNowPacket {
+  uint16_t magic;
+  uint8_t  type;
+  uint8_t  param;
+  uint16_t value;
+};
+
+struct QueuedPacket {
+  EspNowPacket pkt;
+  int rssi;
+};
+
+static portMUX_TYPE espNowMux = portMUX_INITIALIZER_UNLOCKED;
+static const int RX_QUEUE_SIZE = 8;
+static QueuedPacket rxQueue[RX_QUEUE_SIZE];
+static volatile int rxHead = 0, rxTail = 0;
+
+#if !(defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3)
+// Fallback penangkap RSSI untuk ESP32 Arduino Core 2.x
+static volatile int promiscuousPeerRssi = -65;
+
+void onPromiscuousRx(void *buf, wifi_promiscuous_pkt_type_t type) {
+  if (type != WIFI_PKT_MGMT) return;
+  const wifi_promiscuous_pkt_t *ppkt = (const wifi_promiscuous_pkt_t *)buf;
+  if (ppkt->rx_ctrl.sig_len < 24) return;
+  const uint8_t *srcMac = ppkt->payload + 10;
+  if (memcmp(srcMac, PEER_MAC, 6) == 0) {
+    promiscuousPeerRssi = ppkt->rx_ctrl.rssi;
+  }
+}
+#endif
+
+void enqueueIncomingPacket(const uint8_t *srcMac, const uint8_t *data, int len, int rssi) {
+  if (!srcMac || !data || len != (int)sizeof(EspNowPacket)) return;
+  if (memcmp(srcMac, PEER_MAC, 6) != 0) return;
+
+  EspNowPacket incoming;
+  memcpy(&incoming, data, sizeof(EspNowPacket));
+  if (incoming.magic != ESPNOW_MAGIC) return;
+
+  portENTER_CRITICAL(&espNowMux);
+  int nextHead = (rxHead + 1) % RX_QUEUE_SIZE;
+  if (nextHead != rxTail) {
+    rxQueue[rxHead].pkt = incoming;
+    rxQueue[rxHead].rssi = rssi;
+    rxHead = nextHead;
+  }
+  portEXIT_CRITICAL(&espNowMux);
+}
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  int rssi = (info && info->rx_ctrl) ? info->rx_ctrl->rssi : -60;
+  enqueueIncomingPacket(info ? info->src_addr : nullptr, data, len, rssi);
+}
+#else
+void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  enqueueIncomingPacket(mac, data, len, promiscuousPeerRssi);
+}
+#endif
+
+bool popIncomingPacket(QueuedPacket &out) {
+  bool hasData = false;
+  portENTER_CRITICAL(&espNowMux);
+  if (rxTail != rxHead) {
+    out = rxQueue[rxTail];
+    rxTail = (rxTail + 1) % RX_QUEUE_SIZE;
+    hasData = true;
+  }
+  portEXIT_CRITICAL(&espNowMux);
+  return hasData;
+}
+
+void sendEspPacket(EspPacketType type, uint8_t param = 0, uint16_t value = 0) {
+  EspNowPacket pkt;
+  pkt.magic = ESPNOW_MAGIC;
+  pkt.type = (uint8_t)type;
+  pkt.param = param;
+  pkt.value = value;
+  esp_now_send(PEER_MAC, (const uint8_t *)&pkt, sizeof(pkt));
+}
+
+// ---------- STATE RADAR & EVENT ----------
+enum RadarState { RS_SCANNING, RS_REUNION, RS_CONNECTED, RS_FIREWORKS };
+RadarState radarState = RS_SCANNING;
+bool espNowActive = false;
+bool wifiWasConnectedBeforeRadar = false;
+
+// Proximity & RSSI smoothing
+int rssiSamples[4] = {-90, -90, -90, -90};
+int rssiSampleIdx = 0;
+int rssiSampleCount = 0;
+int avgRssi = -90;
+int nearStreak = 0;
+unsigned long lastPeerSeen = 0;
+unsigned long lastPingSent = 0;
+unsigned long lastRadarBeep = 0;
+unsigned long lastRadarFrame = 0;
+int radarRadius = 10;
+int prevRadarRadius = -1;
+int radarAngle = 0;
+int prevRadarAngle = -1;
+
+// Event Poin 2: Reunion + Duet + Encounter Counter
+uint16_t encounterCount = 0;
+uint16_t comboCount = 0;
+unsigned long reunionStartMs = 0;
+unsigned long lastReunionFrame = 0;
+bool duetNextDue = false;
+uint8_t pendingDuetStep = 0;
+unsigned long duetTriggerAt = 0;
+
+// Event Poin 1: Cross-Screen Handoff (0=Hati, 1=Bintang, 2=Kilat)
+const char *OBJ_NAMES[3] = {"Hati", "Bintang", "Kilat"};
+uint8_t selectedObj = 0;
+
+enum FlyMode { FLY_NONE, FLY_OUT, FLY_IN, FLY_BOUNCE };
+FlyMode flyMode = FLY_NONE;
+uint8_t flyObjType = 0;
+float flyX = 120.0f;
+float flyY = 60.0f;
+float flyVx = 0.0f;
+int flyBounceTicks = 0;
+unsigned long lastConnectedFrame = 0;
+
+// Event Poin 4: Co-op Touch Combo & Fireworks
+unsigned long myLastTouchMs = 0;
+unsigned long peerLastTouchMs = 0;
+unsigned long fireworksStartMs = 0;
+unsigned long lastFireworkFrame = 0;
+
+struct Spark {
+  float x, y, vx, vy;
+  uint16_t color;
+  bool active;
+};
+const int SPARK_COUNT = 24;
+Spark sparks[SPARK_COUNT];
+int fireworkWave = 0;
+
+// ---------- GAMBAR OBJEK LINTAS LAYAR ----------
+void drawHeartIcon(Adafruit_GFX &g, int cx, int cy, int r, uint16_t color) {
+  int half = max(3, r / 2);
+  g.fillCircle(cx - half, cy - half / 2, half, color);
+  g.fillCircle(cx + half, cy - half / 2, half, color);
+  g.fillTriangle(cx - r, cy - half / 4, cx + r, cy - half / 4, cx, cy + r, color);
+}
+
+void drawStarIcon(Adafruit_GFX &g, int cx, int cy, int r, uint16_t color) {
+  int inner = max(3, r * 2 / 5);
+  g.fillTriangle(cx, cy - r, cx - inner, cy, cx + inner, cy, color);
+  g.fillTriangle(cx, cy + r, cx - inner, cy, cx + inner, cy, color);
+  g.fillTriangle(cx - r, cy, cx, cy - inner, cx, cy + inner, color);
+  g.fillTriangle(cx + r, cy, cx, cy - inner, cx, cy + inner, color);
+}
+
+void drawBoltIcon(Adafruit_GFX &g, int cx, int cy, int r, uint16_t color) {
+  g.fillTriangle(cx + 2, cy - r, cx - r / 2, cy + 2, cx + 2, cy + 2, color);
+  g.fillTriangle(cx - 2, cy + r, cx + r / 2, cy - 2, cx - 2, cy - 2, color);
+}
+
+void drawThrowObject(Adafruit_GFX &g, uint8_t objType, int cx, int cy, int size) {
+  if (objType == 0) {
+    drawHeartIcon(g, cx, cy, size, ST77XX_MAGENTA);
+    drawHeartIcon(g, cx, cy, max(4, size - 5), ST77XX_RED);
+  } else if (objType == 1) {
+    drawStarIcon(g, cx, cy, size, ST77XX_YELLOW);
+    g.fillCircle(cx, cy, max(3, size / 4), ST77XX_WHITE);
+  } else {
+    drawBoltIcon(g, cx, cy, size, ST77XX_CYAN);
+  }
+}
+
+uint16_t rssiToColor(int rssi, bool peerVisible) {
+  if (!peerVisible) return ST77XX_CYAN;
+  if (rssi >= RSSI_NEAR_THRESHOLD) return ST77XX_MAGENTA;
+  if (rssi >= -65) return ST77XX_YELLOW;
+  return ST77XX_BLUE;
+}
+
+// ---------- UI & LOGIKA SCANNING ----------
+void drawRadarStaticFrame() {
+  tft.fillScreen(ST77XX_BLACK);
+  centerText(tft, "RADAR ESP-NOW", UI_Y + 8, 2, ST77XX_GREEN);
+  centerText(tft, IS_INITIATOR ? "Device A (Kiri)" : "Device B (Kanan)", UI_Y + 28, 1, ST77XX_WHITE);
+  int cx = SCREEN_W / 2;
+  int cy = UI_Y + 106;
+  tft.drawCircle(cx, cy, 62, 0x2104);
+  tft.drawCircle(cx, cy, 40, 0x2104);
+  tft.drawCircle(cx, cy, 20, 0x2104);
+  tft.drawFastHLine(cx - 62, cy, 124, 0x2104);
+  tft.drawFastVLine(cx, cy - 62, 124, 0x2104);
+  centerText(tft, "Tahan Touch/Back: batal", UI_Y + 226, 1, ST77XX_YELLOW);
+  prevRadarRadius = -1;
+  prevRadarAngle = -1;
+}
+
+void drawRadarStatusBar(bool peerVisible) {
+  tft.fillRect(0, UI_Y + 174, SCREEN_W, 48, ST77XX_BLACK);
+  uint16_t col = rssiToColor(avgRssi, peerVisible);
+
+  String statusText = "Mencari teman...";
+  if (peerVisible) {
+    if (avgRssi >= RSSI_NEAR_THRESHOLD) statusText = "SANGAT DEKAT!";
+    else if (avgRssi >= -65) statusText = "Mendekat...";
+    else statusText = "Terdeteksi (Jauh)";
+  }
+  centerText(tft, statusText, UI_Y + 176, 2, col);
+
+  // Bar sinyal kedekatan (-90 dBm .. -35 dBm)
+  int barW = 0;
+  if (peerVisible) {
+    int clamped = constrain(avgRssi, -90, -35);
+    barW = map(clamped, -90, -35, 8, 156);
+  }
+  tft.drawRoundRect(40, UI_Y + 198, 160, 12, 4, ST77XX_WHITE);
+  if (barW > 0) tft.fillRect(42, UI_Y + 200, barW, 8, col);
+
+  String rssiTxt = peerVisible ? (String(avgRssi) + " dBm") : "Menunggu sinyal...";
+  centerText(tft, rssiTxt, UI_Y + 214, 1, ST77XX_WHITE);
+}
+
+void updateRadarScanning() {
+  unsigned long now = millis();
+  bool peerVisible = (lastPeerSeen > 0 && now - lastPeerSeen < 2000);
+
+  if (now - lastPingSent >= 250) {
+    lastPingSent = now;
+    sendEspPacket(PKT_PING, 0, encounterCount);
+    drawRadarStatusBar(peerVisible);
+  }
+
+  // Buzzer ping makin cepat saat peer mendekat
+  if (peerVisible) {
+    int clamped = constrain(avgRssi, -85, -40);
+    unsigned long interval = (unsigned long)map(clamped, -85, -40, 950, 180);
+    uint16_t freq = (uint16_t)map(clamped, -85, -40, 900, 1850);
+    if (now - lastRadarBeep >= interval) {
+      lastRadarBeep = now;
+      playToneAsync(freq, 22);
+    }
+  }
+
+  // Animasi sweep & ring radar (zero-RAM direct draw)
+  if (now - lastRadarFrame >= 55) {
+    lastRadarFrame = now;
+    int cx = SCREEN_W / 2;
+    int cy = UI_Y + 106;
+    uint16_t col = rssiToColor(avgRssi, peerVisible);
+
+    if (prevRadarRadius > 0) {
+      tft.drawCircle(cx, cy, prevRadarRadius, ST77XX_BLACK);
+    }
+    if (prevRadarAngle >= 0) {
+      float rad = prevRadarAngle * 0.0174533f;
+      tft.drawLine(cx, cy, cx + (int)(cosf(rad) * 58), cy + (int)(sinf(rad) * 58), ST77XX_BLACK);
+    }
+
+    // Kembalikan grid tipis
+    tft.drawCircle(cx, cy, 62, 0x2104);
+    tft.drawCircle(cx, cy, 40, 0x2104);
+    tft.drawCircle(cx, cy, 20, 0x2104);
+    tft.drawFastHLine(cx - 62, cy, 124, 0x2104);
+    tft.drawFastVLine(cx, cy - 62, 124, 0x2104);
+
+    radarRadius += 4;
+    if (radarRadius > 60) radarRadius = 8;
+    radarAngle = (radarAngle + 15) % 360;
+
+    float rad = radarAngle * 0.0174533f;
+    tft.drawCircle(cx, cy, radarRadius, col);
+    tft.drawLine(cx, cy, cx + (int)(cosf(rad) * 58), cy + (int)(sinf(rad) * 58), col);
+    tft.fillCircle(cx, cy, 4, col);
+
+    prevRadarRadius = radarRadius;
+    prevRadarAngle = radarAngle;
+  }
+}
+
+// ---------- EVENT POIN 2: REUNION + DUET BUZZER + STREAK ----------
+uint16_t calcFriendshipLevel(uint16_t meets) {
+  return (meets / 3) + 1;
+}
+
+void drawConnectedHeader();
+
+void enterConnectedMode() {
+  radarState = RS_CONNECTED;
+  flyMode = FLY_NONE;
+  myLastTouchMs = 0;
+  peerLastTouchMs = 0;
+  lastPeerSeen = millis();
+
+  tft.fillScreen(ST77XX_BLACK);
+  drawConnectedHeader();
+}
+
+void startReunion(uint16_t countValue) {
+  encounterCount = countValue;
+  prefs.putUInt("meets", encounterCount);
+  radarState = RS_REUNION;
+  reunionStartMs = millis();
+  lastReunionFrame = 0;
+  duetNextDue = false;
+
+  tft.fillScreen(ST77XX_BLACK);
+  centerText(tft, "KETEMU!", UI_Y + 14, 3, ST77XX_MAGENTA);
+  String sub = "Ke-" + String(encounterCount) + "  Lv." + String(calcFriendshipLevel(encounterCount));
+  centerText(tft, sub, UI_Y + 192, 2, ST77XX_YELLOW);
+  centerText(tft, "Saling menyapa...", UI_Y + 218, 1, ST77XX_CYAN);
+
+  if (IS_INITIATOR) {
+    // Device A mulai nada duet pertama (C6), lalu kirim step 1 ke Device B
+    playToneAsync(1047, 130);
+    pendingDuetStep = 1;
+    duetTriggerAt = millis() + 180;
+    duetNextDue = true;
+  }
+}
+
+void handleDuetStep(uint8_t step) {
+  if (radarState != RS_REUNION) return;
+  if (step == 1 && !IS_INITIATOR) {
+    playToneAsync(1319, 130);          // Device B balas E6
+    pendingDuetStep = 2;
+    duetTriggerAt = millis() + 180;
+    duetNextDue = true;
+  } else if (step == 2 && IS_INITIATOR) {
+    playToneAsync(1568, 130);          // Device A balas G6
+    pendingDuetStep = 3;
+    duetTriggerAt = millis() + 180;
+    duetNextDue = true;
+  } else if (step == 3 && !IS_INITIATOR) {
+    playToneAsync(2093, 210);          // Device B tutup C7
+  }
+}
+
+void updateReunion() {
+  unsigned long now = millis();
+
+  if (duetNextDue && (long)(now - duetTriggerAt) >= 0) {
+    duetNextDue = false;
+    sendEspPacket(PKT_DUET_STEP, pendingDuetStep, encounterCount);
+  }
+
+  if (now - lastReunionFrame >= 45) {
+    lastReunionFrame = now;
+    int lookDir = IS_INITIATOR ? 18 : -18;   // A melirik kanan, B melirik kiri
+    int pulse = ((now / 180) % 2 == 0) ? 14 : 18;
+
+    if (ensureCanvas()) {
+      canvas->fillScreen(ST77XX_BLACK);
+      // Mata senang (^ ^) condong menghadap device sebelah
+      int lx = 70 + lookDir;
+      int rx = 170 + lookDir;
+      int cy = 70;
+      canvas->fillCircle(lx, cy, 30, ST77XX_CYAN);
+      canvas->fillCircle(lx, cy + 15, 28, ST77XX_BLACK);
+      canvas->fillCircle(rx, cy, 30, ST77XX_CYAN);
+      canvas->fillCircle(rx, cy + 15, 28, ST77XX_BLACK);
+      // Pipi & hati berdenyut di sisi menghadap teman
+      canvas->fillCircle(lx - 22, cy + 12, 6, ST77XX_MAGENTA);
+      canvas->fillCircle(rx + 22, cy + 12, 6, ST77XX_MAGENTA);
+      drawHeartIcon(*canvas, 120 + lookDir * 2, 24, pulse, ST77XX_RED);
+      tft.drawRGBBitmap(0, UI_Y + 55, canvas->getBuffer(), SCREEN_W, 120);
+    }
+  }
+
+  if (now - reunionStartMs >= 2600) {
+    enterConnectedMode();
+  }
+}
+
+// ---------- EVENT POIN 1 & 4: MODE TERHUBUNG (LINTAS LAYAR + CO-OP COMBO) ----------
+void drawConnectedHeader() {
+  tft.fillRect(0, UI_Y, SCREEN_W, 56, ST77XX_BLACK);
+  centerText(tft, "TERHUBUNG", UI_Y + 6, 2, ST77XX_GREEN);
+  String info = "Kirim: < " + String(OBJ_NAMES[selectedObj]) + " >";
+  centerText(tft, info, UI_Y + 28, 1, ST77XX_YELLOW);
+  String sideHint = IS_INITIATOR ? "Sisi Kiri --> Teman" : "Teman <-- Sisi Kanan";
+  centerText(tft, sideHint, UI_Y + 42, 1, ST77XX_CYAN);
+
+  tft.fillRect(0, UI_Y + 184, SCREEN_W, 56, ST77XX_BLACK);
+  String stats = "Ketemu: " + String(encounterCount) + "  Combo: " + String(comboCount);
+  centerText(tft, stats, UI_Y + 190, 1, ST77XX_WHITE);
+  centerText(tft, "Tap Touch: Lempar / Sentuh Bareng", UI_Y + 208, 1, ST77XX_MAGENTA);
+  centerText(tft, "Kiri/Kanan: ganti | Tahan: keluar", UI_Y + 224, 1, ST77XX_YELLOW);
+}
+
+void startThrowOut(uint8_t objType) {
+  flyMode = FLY_OUT;
+  flyObjType = objType;
+  flyX = 120.0f;
+  flyY = 60.0f;
+  // Device A (kiri) lempar ke kanan (+); Device B (kanan) lempar ke kiri (-)
+  flyVx = IS_INITIATOR ? 13.0f : -13.0f;
+  beepWhoosh();
+}
+
+void startThrowIn(uint8_t objType) {
+  flyMode = FLY_IN;
+  flyObjType = objType;
+  // Masuk dari tepi yang berbatasan dengan device pengirim
+  flyX = IS_INITIATOR ? (SCREEN_W + 18.0f) : -18.0f;
+  flyY = 60.0f;
+  flyVx = IS_INITIATOR ? -12.0f : 12.0f;
+  beepCatch();
+}
+
+void spawnFireworkWave(int cx, int cy) {
+  const uint16_t palette[5] = {
+    ST77XX_CYAN, ST77XX_YELLOW, ST77XX_MAGENTA, ST77XX_GREEN, ST77XX_ORANGE
+  };
+  uint16_t baseCol = palette[fireworkWave % 5];
+  for (int i = 0; i < SPARK_COUNT; i++) {
+    float ang = (2.0f * 3.14159f * i) / SPARK_COUNT;
+    float spd = 2.4f + (float)random(10, 42) / 10.0f;
+    sparks[i].x = cx;
+    sparks[i].y = cy;
+    sparks[i].vx = cosf(ang) * spd;
+    sparks[i].vy = sinf(ang) * spd;
+    sparks[i].color = (i % 3 == 0) ? ST77XX_WHITE : baseCol;
+    sparks[i].active = true;
+  }
+}
+
+void startCoopFireworks(uint16_t newComboCount) {
+  comboCount = newComboCount;
+  prefs.putUInt("combos", comboCount);
+  radarState = RS_FIREWORKS;
+  fireworksStartMs = millis();
+  lastFireworkFrame = 0;
+  fireworkWave = 0;
+  myLastTouchMs = 0;
+  peerLastTouchMs = 0;
+
+  releaseCanvas();                     // Kembang api digambar full-screen ringan
+  tft.fillScreen(ST77XX_BLACK);
+  centerText(tft, "CO-OP COMBO!", UI_Y + 95, 3, ST77XX_YELLOW);
+  centerText(tft, "Combo ke-" + String(comboCount) + "!", UI_Y + 132, 2, ST77XX_CYAN);
+  beepFanfare();
+  spawnFireworkWave(SCREEN_W / 2, UI_Y + 70);
+}
+
+void updateFireworks() {
+  unsigned long now = millis();
+  unsigned long elapsed = now - fireworksStartMs;
+
+  if (elapsed >= 950 && fireworkWave == 0) {
+    fireworkWave = 1;
+    spawnFireworkWave(65, UI_Y + 60);
+    playToneAsync(1760, 45);
+  } else if (elapsed >= 1850 && fireworkWave == 1) {
+    fireworkWave = 2;
+    spawnFireworkWave(175, UI_Y + 60);
+    playToneAsync(2093, 60);
+  }
+
+  if (now - lastFireworkFrame >= 35) {
+    lastFireworkFrame = now;
+    for (int i = 0; i < SPARK_COUNT; i++) {
+      if (!sparks[i].active) continue;
+      // Hapus posisi lama
+      tft.fillCircle((int)sparks[i].x, (int)sparks[i].y, 3, ST77XX_BLACK);
+
+      sparks[i].x += sparks[i].vx;
+      sparks[i].y += sparks[i].vy;
+      sparks[i].vy += 0.18f;           // Gravitasi ringan
+
+      if (sparks[i].x < 4 || sparks[i].x >= SCREEN_W - 4 ||
+          sparks[i].y < UI_Y + 4 || sparks[i].y >= UI_Y + 236) {
+        sparks[i].active = false;
+      } else {
+        tft.fillCircle((int)sparks[i].x, (int)sparks[i].y, 3, sparks[i].color);
+      }
+    }
+    // Jaga teks tetap terbaca di tengah
+    centerText(tft, "CO-OP COMBO!", UI_Y + 95, 3, ST77XX_YELLOW);
+    centerText(tft, "Combo ke-" + String(comboCount) + "!", UI_Y + 132, 2, ST77XX_CYAN);
+  }
+
+  if (elapsed >= 3000) {
+    enterConnectedMode();
+  }
+}
+
+void handleConnectedTouch() {
+  unsigned long now = millis();
+  myLastTouchMs = now;
+  sendEspPacket(PKT_TOUCH_SYNC, selectedObj, comboCount);
+
+  // Cek apakah teman juga menyentuh dalam rentang waktu Co-op Combo
+  if (peerLastTouchMs > 0 && now - peerLastTouchMs <= COOP_TOUCH_WINDOW_MS) {
+    uint16_t nextCombo = comboCount + 1;
+    sendEspPacket(PKT_COOP_FIRE, 0, nextCombo);
+    startCoopFireworks(nextCombo);
+    return;
+  }
+
+  // Tap tunggal -> lempar objek lintas layar ke teman!
+  startThrowOut(selectedObj);
+}
+
+void updateConnected() {
+  unsigned long now = millis();
+
+  if (now - lastPingSent >= 600) {
+    lastPingSent = now;
+    sendEspPacket(PKT_PING, 1, encounterCount);
+  }
+
+  // Jika peer lama tidak terdengar, kembali ke Radar
+  if (now - lastPeerSeen > PEER_LOST_TIMEOUT_MS) {
+    beepError();
+    message("Terputus", "Mencari ulang...", ST77XX_ORANGE);
+    delay(1000);
+    radarState = RS_SCANNING;
+    nearStreak = 0;
+    rssiSampleCount = 0;
+    lastPeerSeen = 0;
+    releaseCanvas();
+    drawRadarStaticFrame();
+    return;
+  }
+
+  if (now - lastConnectedFrame < 32) return;
+  lastConnectedFrame = now;
+
+  bool coopPromptActive = (peerLastTouchMs > 0 && now - peerLastTouchMs <= COOP_TOUCH_WINDOW_MS);
+
+  if (!ensureCanvas()) return;
+  canvas->fillScreen(ST77XX_BLACK);
+
+  if (flyMode == FLY_OUT) {
+    flyX += flyVx;
+    drawThrowObject(*canvas, flyObjType, (int)flyX, (int)flyY, 18);
+    // Jejak kecepatan
+    int trailX = (int)(flyX - flyVx * 1.4f);
+    canvas->fillCircle(trailX, (int)flyY, 5, ST77XX_WHITE);
+
+    bool exited = IS_INITIATOR ? (flyX > SCREEN_W + 20) : (flyX < -20);
+    if (exited) {
+      flyMode = FLY_NONE;
+      // Tepat saat objek keluar tepi layar, kirim sinyal muncul ke device sebelah!
+      sendEspPacket(PKT_THROW_ARRIVE, flyObjType, 0);
+    }
+  } else if (flyMode == FLY_IN) {
+    flyX += flyVx;
+    drawThrowObject(*canvas, flyObjType, (int)flyX, (int)flyY, 18);
+    int trailX = (int)(flyX - flyVx * 1.3f);
+    canvas->fillCircle(trailX, (int)flyY, 5, ST77XX_WHITE);
+
+    bool arrivedCenter = IS_INITIATOR ? (flyX <= 120.0f) : (flyX >= 120.0f);
+    if (arrivedCenter) {
+      flyX = 120.0f;
+      flyMode = FLY_BOUNCE;
+      flyBounceTicks = 18;
+    }
+  } else if (flyMode == FLY_BOUNCE) {
+    int bounceSize = 18 + (flyBounceTicks % 4) * 2;
+    drawThrowObject(*canvas, flyObjType, 120, 60, bounceSize);
+    int sparkR = (20 - flyBounceTicks) * 3;
+    canvas->drawCircle(120, 60, sparkR, ST77XX_YELLOW);
+    if (--flyBounceTicks <= 0) {
+      flyMode = FLY_NONE;
+    }
+  } else if (coopPromptActive) {
+    // Teman baru saja menyentuh -> ajak sentuh bareng untuk Co-op Combo!
+    int pulse = ((now / 120) % 2 == 0) ? 20 : 25;
+    drawStarIcon(*canvas, 120, 42, pulse, ST77XX_YELLOW);
+    centerText(*canvas, "TAP SEKARANG!", 82, 2, ST77XX_MAGENTA);
+    centerText(*canvas, "untuk Co-op Combo!", 104, 1, ST77XX_CYAN);
+  } else {
+    // Idle terhubung: mata ramah mengintip ke arah device sebelah
+    int lookDir = IS_INITIATOR ? 16 : -16;
+    int blinkH = ((now / 2800) % 10 == 0 && (now % 2800) < 120) ? 10 : 66;
+    int top = 60 - blinkH / 2;
+    int r = min(18, blinkH / 2);
+    canvas->fillRoundRect(45 + lookDir, top, 56, blinkH, r, ST77XX_CYAN);
+    canvas->fillRoundRect(139 + lookDir, top, 56, blinkH, r, ST77XX_CYAN);
+  }
+
+  tft.drawRGBBitmap(0, UI_Y + 60, canvas->getBuffer(), SCREEN_W, 120);
+}
+
+// ---------- PROSES PAKET ESP-NOW DI LOOP UTAMA ----------
+void processEspNowPackets() {
+  QueuedPacket item;
+  while (popIncomingPacket(item)) {
+    unsigned long now = millis();
+    lastPeerSeen = now;
+
+    // Perbarui rata-rata RSSI
+    rssiSamples[rssiSampleIdx] = item.rssi;
+    rssiSampleIdx = (rssiSampleIdx + 1) % 4;
+    if (rssiSampleCount < 4) rssiSampleCount++;
+    int sum = 0;
+    for (int i = 0; i < rssiSampleCount; i++) sum += rssiSamples[i];
+    avgRssi = sum / rssiSampleCount;
+
+    switch (item.pkt.type) {
+      case PKT_PING:
+        if (radarState == RS_SCANNING) {
+          // Self-healing: jika teman sudah masuk mode terhubung (param == 1), ikut masuk
+          if (item.pkt.param == 1) {
+            startReunion(item.pkt.value > 0 ? item.pkt.value : encounterCount + 1);
+            break;
+          }
+          if (avgRssi >= RSSI_NEAR_THRESHOLD) {
+            nearStreak++;
+          } else {
+            nearStreak = 0;
+          }
+          // Device A (Initiator) memicu event pertemuan setelah stabil dekat 3 ping (~0.75s)
+          if (IS_INITIATOR && nearStreak >= 3) {
+            uint16_t nextMeet = encounterCount + 1;
+            sendEspPacket(PKT_MEET_START, 0, nextMeet);
+            startReunion(nextMeet);
+          }
+        } else if (IS_INITIATOR && item.pkt.param == 0 &&
+                   (radarState == RS_REUNION || radarState == RS_CONNECTED)) {
+          // Self-healing: Device B belum terima PKT_MEET_START -> kirim ulang
+          sendEspPacket(PKT_MEET_START, 0, encounterCount);
+        }
+        break;
+
+      case PKT_MEET_START:
+        if (radarState == RS_SCANNING) {
+          startReunion(item.pkt.value > 0 ? item.pkt.value : encounterCount + 1);
+        }
+        break;
+
+      case PKT_DUET_STEP:
+        handleDuetStep(item.pkt.param);
+        break;
+
+      case PKT_THROW_ARRIVE:
+        if (radarState == RS_CONNECTED || radarState == RS_REUNION) {
+          if (radarState == RS_REUNION) enterConnectedMode();
+          startThrowIn(item.pkt.param % 3);
+        }
+        break;
+
+      case PKT_TOUCH_SYNC:
+        if (radarState == RS_CONNECTED) {
+          peerLastTouchMs = now;
+          playToneAsync(1500, 35);
+          // Jika kita juga baru menyentuh dalam window combo -> picu kembang api!
+          if (myLastTouchMs > 0 && now - myLastTouchMs <= COOP_TOUCH_WINDOW_MS) {
+            uint16_t nextCombo = max(comboCount, item.pkt.value) + 1;
+            sendEspPacket(PKT_COOP_FIRE, 0, nextCombo);
+            startCoopFireworks(nextCombo);
+          }
+        }
+        break;
+
+      case PKT_COOP_FIRE:
+        if (radarState == RS_CONNECTED || radarState == RS_REUNION) {
+          startCoopFireworks(item.pkt.value > 0 ? item.pkt.value : comboCount + 1);
+        }
+        break;
+
+      case PKT_BYE:
+        if (radarState != RS_SCANNING) {
+          beepBack();
+          message("Teman Keluar", "Kembali scan...", ST77XX_ORANGE);
+          delay(1000);
+          radarState = RS_SCANNING;
+          nearStreak = 0;
+          rssiSampleCount = 0;
+          lastPeerSeen = 0;
+          releaseCanvas();
+          drawRadarStaticFrame();
+        }
+        break;
+    }
+  }
+}
+
+void openRadar() {
+  releaseCanvas();
+  gif.close();
+  message("ESP-NOW", "Menyiapkan Radar...", ST77XX_GREEN);
+
+  wifiWasConnectedBeforeRadar = (WiFi.status() == WL_CONNECTED);
+  WiFi.mode(WIFI_STA);
+  Serial.printf("%s | MAC: %s\n", DEVICE_NAME, WiFi.macAddress().c_str());
+  WiFi.disconnect(false);
+  delay(80);
+
+  // Kunci channel ESP-NOW agar Device A & B selalu bertemu meski offline
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+
+  if (esp_now_init() != ESP_OK) {
+    beepError();
+    message("Error", "Gagal ESP-NOW", ST77XX_RED);
+    delay(1500);
+    showMenu();
+    return;
+  }
+
+  esp_now_register_recv_cb(onEspNowRecv);
+
+  esp_now_peer_info_t peerInfo;
+  memset(&peerInfo, 0, sizeof(peerInfo));
+  memcpy(peerInfo.peer_addr, PEER_MAC, 6);
+  peerInfo.channel = ESPNOW_CHANNEL;
+  peerInfo.ifidx = WIFI_IF_STA;
+  peerInfo.encrypt = false;
+
+  if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+    esp_now_deinit();
+    beepError();
+    message("Error", "Gagal Tambah Peer", ST77XX_RED);
+    delay(1500);
+    showMenu();
+    return;
+  }
+
+#if !(defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3)
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_promiscuous_rx_cb(onPromiscuousRx);
+#endif
+
+  espNowActive = true;
+  rxHead = rxTail = 0;
+  radarState = RS_SCANNING;
+  rssiSampleIdx = 0;
+  rssiSampleCount = 0;
+  avgRssi = -90;
+  nearStreak = 0;
+  lastPeerSeen = 0;
+  lastPingSent = 0;
+  lastRadarBeep = 0;
+  lastRadarFrame = 0;
+  myLastTouchMs = 0;
+  peerLastTouchMs = 0;
+
+  screen = SC_RADAR;
+  drawRadarStaticFrame();
+  drawRadarStatusBar(false);
+}
+
+void closeRadar() {
+  if (espNowActive) {
+    sendEspPacket(PKT_BYE);
+    delay(30);
+#if !(defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3)
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_promiscuous_rx_cb(nullptr);
+#endif
+    esp_now_deinit();
+    espNowActive = false;
+  }
+  stopBuzzerNow();
+
+  // Sambungkan kembali WiFi di background bila sebelumnya tersambung
+  if (wifiWasConnectedBeforeRadar) {
+    String ssid = prefs.getString("ssid", "");
+    if (ssid.length()) {
+      WiFi.begin(ssid.c_str(), prefs.getString("pass", "").c_str());
+    }
+  }
+}
+
+void updateRadar(int ev) {
+  processEspNowPackets();
+
+  switch (radarState) {
+    case RS_SCANNING:
+      updateRadarScanning();
+      break;
+
+    case RS_REUNION:
+      updateReunion();
+      break;
+
+    case RS_CONNECTED:
+      if (ev == EV_LEFT || ev == EV_RIGHT) {
+        selectedObj = (selectedObj + (ev == EV_RIGHT ? 1 : 2)) % 3;
+        beepClick();
+        drawConnectedHeader();
+      } else if (ev == EV_TOUCH_TAP || ev == EV_OK) {
+        handleConnectedTouch();
+      }
+      updateConnected();
+      break;
+
+    case RS_FIREWORKS:
+      updateFireworks();
+      break;
   }
 }
 
@@ -577,7 +1419,7 @@ bool downloadAndSaveGIF(String url, const char* localPath) {
   if (url == "" || url == "null") return false;
 
   WiFiClientSecure client;
-  client.setInsecure();                 // Sertifikat server tidak diverifikasi (hemat RAM)
+  client.setInsecure();
   HTTPClient http;
   http.setConnectTimeout(8000);
   http.setTimeout(15000);
@@ -591,7 +1433,7 @@ bool downloadAndSaveGIF(String url, const char* localPath) {
   if (httpCode == HTTP_CODE_OK) {
     File file = LittleFS.open("/tmp.gif", "w");
     if (file) {
-      int expected = http.getSize();    // -1 kalau server tidak memberi ukuran
+      int expected = http.getSize();
       int written = http.writeToStream(&file);
       file.close();
       ok = written > 0 && (expected < 0 || written == expected);
@@ -600,7 +1442,7 @@ bool downloadAndSaveGIF(String url, const char* localPath) {
   }
   http.end();
 
-  if (ok) {                             // Pastikan isinya benar-benar GIF
+  if (ok) {
     File check = LittleFS.open("/tmp.gif", "r");
     char head[3] = {0};
     check.read((uint8_t *)head, 3);
@@ -619,7 +1461,6 @@ bool downloadAndSaveGIF(String url, const char* localPath) {
 
 void syncOneGif(String newUrl, String &currentUrl, const char* key,
                 const char* path, const char* title) {
-  // Jika slot dikosongkan / dihapus di server, bersihkan file lokal juga
   if (newUrl == "" || newUrl == "null") {
     if (LittleFS.exists(path)) LittleFS.remove(path);
     if (currentUrl != "") {
@@ -629,7 +1470,7 @@ void syncOneGif(String newUrl, String &currentUrl, const char* key,
     return;
   }
 
-  if (newUrl == currentUrl && LittleFS.exists(path)) return;   // Sudah terbaru
+  if (newUrl == currentUrl && LittleFS.exists(path)) return;
 
   message(title, "Menyimpan...", ST77XX_CYAN);
   if (downloadAndSaveGIF(newUrl, path)) {
@@ -646,12 +1487,11 @@ void syncOneGif(String newUrl, String &currentUrl, const char* key,
 void syncGifsWithServer() {
   if (WiFi.status() != WL_CONNECTED) return;
 
-  // Bebaskan buffer canvas & GIF sebelum membuka TLS agar RAM lega (terutama di ESP32-C3)
   gif.close();
   releaseCanvas();
 
   String payload;
-  {                                     // Blok ini membebaskan RAM TLS setelah selesai
+  {
     WiFiClientSecure client;
     client.setInsecure();
     HTTPClient http;
@@ -727,7 +1567,7 @@ bool startGifSlot(int slot) {
   if (!LittleFS.exists(path)) return false;
 
   gif.close();
-  releaseCanvas();                     // GIF tidak butuh GFXcanvas16
+  releaseCanvas();
   tft.fillScreen(ST77XX_BLACK);
 
   if (gif.open(path, GIFOpenFile, GIFCloseFile, GIFReadFile, GIFSeekFile, gifDraw)) {
@@ -747,7 +1587,6 @@ void openGif() {
     syncGifsWithServer();
   }
 
-  // Coba slot aktif; jika kosong, otomatis fallback ke slot lainnya
   int otherSlot = (activeGifSlot == 1) ? 2 : 1;
   if (startGifSlot(activeGifSlot)) return;
   if (startGifSlot(otherSlot)) return;
@@ -768,7 +1607,6 @@ void switchGifSlot() {
   beepClick();
   if (startGifSlot(target)) return;
 
-  // Jika slot tujuan kosong, beri tahu sebentar lalu lanjutkan slot yang masih ada
   message("Slot " + String(target), "Masih kosong", ST77XX_ORANGE);
   delay(900);
   if (!startGifSlot(activeGifSlot)) {
@@ -789,7 +1627,6 @@ void updateGif() {
 void setup() {
   Serial.begin(115200);
 
-  // Inisialisasi tombol, touch, dan buzzer
   pinMode(BTN_LEFT_PIN, INPUT_PULLUP);
   pinMode(BTN_RIGHT_PIN, INPUT_PULLUP);
   if (BTN_OK_PIN >= 0) pinMode(BTN_OK_PIN, INPUT_PULLUP);
@@ -797,7 +1634,6 @@ void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
 
-  // Inisialisasi SPI dengan pin khusus board target
   SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
   tft.init(SCREEN_W, SCREEN_H, TFT_SPI_MODE);
   tft.setRotation(TFT_ROT);
@@ -813,8 +1649,11 @@ void setup() {
   prefs.begin("wifi", false);
   currentUrlGif1 = prefs.getString("url1", "");
   currentUrlGif2 = prefs.getString("url2", "");
+  encounterCount = (uint16_t)prefs.getUInt("meets", 0);
+  comboCount = (uint16_t)prefs.getUInt("combos", 0);
 
   WiFi.mode(WIFI_STA);
+  Serial.printf("%s | MAC: %s\n", DEVICE_NAME, WiFi.macAddress().c_str());
 
   String ssid = prefs.getString("ssid", "");
   if (ssid.length()) WiFi.begin(ssid.c_str(), prefs.getString("pass", "").c_str());
@@ -829,7 +1668,7 @@ void setup() {
       beepConfirm();
       message("Tersambung!", ssid, ST77XX_GREEN);
       delay(900);
-      syncGifsWithServer();            // Tarik update GIF secara otomatis saat boot
+      syncGifsWithServer();
     }
   }
   showMenu();
@@ -843,12 +1682,13 @@ void loop() {
     beepBack();
     if (screen == SC_GIF) gif.close();
     if (screen == SC_WIFI) WiFi.scanDelete();
+    if (screen == SC_RADAR) closeRadar();
     showMenu();
     return;
   }
 
-  // Di luar mode Idle Mata, tap sensor sentuh berperan sebagai tombol OK
-  int navEv = (ev == EV_TOUCH_TAP && screen != SC_EYES) ? EV_OK : ev;
+  // Di luar Idle Mata & Radar, tap sensor sentuh berperan sebagai tombol OK
+  int navEv = (ev == EV_TOUCH_TAP && screen != SC_EYES && screen != SC_RADAR) ? EV_OK : ev;
 
   switch (screen) {
     case SC_MENU:
@@ -865,8 +1705,10 @@ void loop() {
           screen = SC_EYES;
           happyUntil = 0;
           tft.fillScreen(ST77XX_BLACK);
-        } else {
+        } else if (menuIndex == 3) {
           openGif();
+        } else {
+          openRadar();
         }
       }
       break;
@@ -902,12 +1744,15 @@ void loop() {
       if (navEv == EV_LEFT || navEv == EV_RIGHT) {
         switchGifSlot();
       } else if (navEv == EV_OK) {
-        // Tekan OK/Touch saat di halaman GIF untuk sinkronisasi ulang dari server
         beepClick();
         openGif();
       } else {
         updateGif();
       }
+      break;
+
+    case SC_RADAR:
+      updateRadar(ev);
       break;
   }
 }
