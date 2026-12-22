@@ -122,6 +122,7 @@ export async function POST(request: Request) {
       { headers: NO_STORE_HEADERS }
     );
   } catch (error: unknown) {
+    console.error('[POST /api/upload] Failed to upload gif:', error);
     // Bersihkan record DB & file yatim di storage jika proses gagal di tengah jalan
     if (insertedRowId) {
       try {

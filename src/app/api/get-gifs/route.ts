@@ -22,6 +22,7 @@ export async function GET() {
       { headers: NO_STORE_HEADERS }
     );
   } catch (error: unknown) {
+    console.error('[GET /api/get-gifs] Failed to fetch active slots:', error);
     return NextResponse.json(
       { error: getErrorMessage(error, 'Gagal mengambil slot GIF.') },
       { status: 500, headers: NO_STORE_HEADERS }

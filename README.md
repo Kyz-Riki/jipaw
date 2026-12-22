@@ -10,11 +10,16 @@ Aplikasi web **Next.js + Supabase** dan firmware **ESP32 (Arduino)** untuk mempr
 - **100% Client-Side Processing** ([`src/lib/gif/`](src/lib/gif)): Decode GIF87a/89a, auto-resize (`cover` / `contain` / `fill`), pembatasan frame (`downsample` / `truncate` / `reject`), kuantisasi palet RGB565 Median-Cut (16–256 warna), Floyd-Steinberg dithering opsional, dan delta-frame compression.
 - **Preset Layar ESP32**: Termasuk **`240×240`** (Device A — ST7789 1.3"), **`240×280`** (Device B — ST7789 1.69"), OLED 128×64, ST7735, ILI9341, serta input custom `8–1024 px`.
 - **Manajemen Multi-Slot**: Upload langsung ke Slot 1 atau Slot 2, ganti slot, lepas slot, atau hapus permanen (Storage + Database).
-- **Proteksi Opsional (`ADMIN_PIN`)**: Jika environment variable `ADMIN_PIN` diset, seluruh endpoint tulis (`upload`, `set-slot`, `delete-gif`) otomatis dilindungi PIN.
+- **Kirim Pesan & Colekan Jarak Jauh**: Kirim pesan teks + pilihan 5 mood (`Cinta`, `Colek`, `Semangat`, `Peluk`, `Ngambek`) ke Device A, Device B, atau Keduanya lewat server, lengkap dengan riwayat & status **`Diterima Device A/B ✓`**.
+- **Proteksi Opsional (`ADMIN_PIN`)**: Jika environment variable `ADMIN_PIN` diset, seluruh endpoint tulis (`upload`, `set-slot`, `delete-gif`, `pokes`) otomatis dilindungi PIN.
 
 ### Firmware ESP32 ([`kode-esp32/main.ino`](kode-esp32/main.ino))
-- Mendukung konfigurasi **Device A (ESP32-C3 Super Mini — Initiator / Sisi Kiri)** dan **Device B (ESP32 DevKit V1 — Responder / Sisi Kanan)** sesuai [`spesifikasidevice.md`](spesifikasidevice.md) lewat macro `#define DEVICE_A` / `#define DEVICE_B`.
-- 5 menu geser anti-flicker: **WiFi**, **Ucapan**, **Idle Mata** (dengan reaksi senang saat sensor sentuh disentuh), **GIF** (sinkronisasi 2 slot ke LittleFS), dan **Radar (ESP-NOW)**.
+- Auto-detect board **Device A (ESP32-C3 Super Mini — Initiator / Sisi Kiri)** dan **Device B (ESP32 DevKit V1 — Responder / Sisi Kanan)** sesuai [`spesifikasidevice.md`](spesifikasidevice.md) langsung dari pilihan Board di Arduino IDE.
+- 6 menu geser anti-flicker: **WiFi**, **Ucapan**, **Idle Mata** (4 ekspresi: Normal, Kaget, Marah, Senang), **GIF** (sinkronisasi 2 slot ke LittleFS), **Radar (ESP-NOW)**, dan **Pesan** (jarak jauh via Server).
+- **Fitur Pesan & Colekan Jarak Jauh (Menu `Pesan` + Polling Otomatis)**:
+  - Saat tersambung WiFi, ESP32 otomatis memeriksa pesan baru di background (saat idle di Menu Utama tiap 20 dtk / Idle Mata tiap 45 dtk) → langsung memunculkan **Popup Animasi Mood + Melodi Buzzer + Teks Pesan**.
+  - Pesan terakhir disimpan di LittleFS (`/last_poke.json`) agar tetap bisa dibaca saat offline.
+  - Dari menu `Pesan` (atau tombol Kanan di popup), ESP32 juga bisa **mengirim colekan/balasan cepat ke ESP32 satunya lewat internet** (`POST /api/device-poke`).
 - **Fitur ESP-NOW (Menu `Radar`)** — bekerja 100% offline pada Channel 1:
   - **Radar Proximity**: animasi sonar melingkar + bar kekuatan sinyal RSSI + *beep* buzzer yang makin cepat saat kedua device didekatkan.
   - **Event Pertemuan (*Reunion*)**: otomatis aktif saat kedua device sangat dekat (`RSSI >= -52 dBm`), menampilkan mata berbinar yang saling menatap ke arah device sebelah, **duet melodi buzzer bersahutan** (A → B → A → B), serta penghitung *streak* & level persahabatan permanen (`Ketemuan ke-X • Lv.Y`).
@@ -61,6 +66,25 @@ create policy "Public read gifs"
   on public.gifs
   for select
   using (true);
+
+-- Tabel pesan & colekan jarak jauh (Web <-> ESP32 A/B)
+create table if not exists public.pokes (
+  id uuid primary key default gen_random_uuid(),
+  sender text not null default 'Web',
+  target text not null default 'all' check (target in ('all', 'device_a', 'device_b')),
+  mood text not null default 'love' check (mood in ('love', 'poke', 'happy', 'angry', 'hug')),
+  message text not null,
+  delivered_a_at timestamptz,
+  delivered_b_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+alter table public.pokes enable row level security;
+
+create policy "Public read pokes"
+  on public.pokes
+  for select
+  using (true);
 ```
 > Operasi tulis (`INSERT`, `UPDATE`, `DELETE`) dilakukan dari Next.js API Routes menggunakan `SUPABASE_SERVICE_ROLE_KEY`.
 
@@ -83,6 +107,10 @@ Buka [http://localhost:3000](http://localhost:3000).
 | `POST` | `/api/upload` | Upload `multipart/form-data` (`file` GIF valid, `slot` opsional `1`/`2`) | Jika `ADMIN_PIN` diset |
 | `POST` | `/api/set-slot` | Set `{ gifId, slot }` (`1`, `2`, atau `null` untuk lepas slot) | Jika `ADMIN_PIN` diset |
 | `DELETE` / `POST` | `/api/delete-gif` | Hapus GIF dari Storage & database (`{ gifId }` atau `?id=...`) | Jika `ADMIN_PIN` diset |
+| `GET` | `/api/pokes` | Mengembalikan riwayat pesan jarak jauh (Web UI) | Tidak |
+| `POST` / `DELETE` | `/api/pokes` | Kirim atau hapus pesan jarak jauh dari Web | Jika `ADMIN_PIN` diset |
+| `GET` | `/api/device-poke` | Polling ringan untuk ESP32 (`?device=device_a&lastId=...`) + tandai terkirim | Tidak |
+| `POST` | `/api/device-poke` | Kirim colekan/balasan cepat dari ESP32 A ↔ ESP32 B via server | Opsional `x-device-key` |
 
 ---
 

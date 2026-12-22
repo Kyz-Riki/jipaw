@@ -7,6 +7,7 @@ import {
   Cpu,
   Image as ImageIcon,
   LoaderCircle,
+  MessageSquareHeart,
   SlidersHorizontal,
   TriangleAlert,
   Upload,
@@ -25,6 +26,7 @@ import {
 import { AdminPinBar } from '@/components/gif-manager/AdminPinBar';
 import { GifComparisonPreview } from '@/components/gif-manager/GifComparisonPreview';
 import { GifUploaderOptions } from '@/components/gif-manager/GifUploaderOptions';
+import { RemotePokePanel } from '@/components/gif-manager/RemotePokePanel';
 import { SavedGifGallery } from '@/components/gif-manager/SavedGifGallery';
 import type { FeedbackState, GifItem } from '@/components/gif-manager/types';
 
@@ -37,6 +39,7 @@ interface PreloadedGifCache {
 const PIN_STORAGE_KEY = 'esp32_gif_admin_pin';
 
 export default function Home() {
+  const [activeTab, setActiveTab] = useState<'gif' | 'poke'>('gif');
   const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [originalPreviewUrl, setOriginalPreviewUrl] = useState<string | null>(null);
   const [originalMetadata, setOriginalMetadata] = useState<GifStats | null>(null);
@@ -491,7 +494,44 @@ export default function Home() {
         onClearPin={handleClearPin}
       />
 
-      {/* Upload & Processor Section */}
+      {/* Mode Switcher Tabs */}
+      <nav className="mb-6 grid grid-cols-2 gap-2 bg-[#292524] p-1.5 rounded-xl border border-[#44403c]">
+        <button
+          type="button"
+          onClick={() => setActiveTab('gif')}
+          className={`flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
+            activeTab === 'gif'
+              ? 'bg-[#78350f] text-[#fef3c7] border border-[#d97706]'
+              : 'text-[#a8a29e] hover:text-[#e7e5e4]'
+          }`}
+        >
+          <ImageIcon className="w-4 h-4" />
+          <span>Manajer GIF (2 Slot)</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('poke')}
+          className={`flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
+            activeTab === 'poke'
+              ? 'bg-[#78350f] text-[#fef3c7] border border-[#d97706]'
+              : 'text-[#a8a29e] hover:text-[#e7e5e4]'
+          }`}
+        >
+          <MessageSquareHeart className="w-4 h-4" />
+          <span>Kirim Pesan Jarak Jauh</span>
+        </button>
+      </nav>
+
+      {activeTab === 'poke' ? (
+        <RemotePokePanel
+          pinRequired={pinRequired}
+          pinVerified={pinVerified}
+          getWriteHeaders={getWriteHeaders}
+          onUnauthorized={handleUnauthorizedResponse}
+        />
+      ) : (
+        <>
+          {/* Upload & Processor Section */}
       <form
         onSubmit={handleUpload}
         className="bg-[#292524] p-5 sm:p-6 rounded-xl border border-[#44403c] mb-8 space-y-6"
@@ -676,6 +716,8 @@ export default function Home() {
         onAssignSlot={handleAssignSlot}
         onDeleteGif={handleDeleteGif}
       />
+        </>
+      )}
     </main>
   );
 }

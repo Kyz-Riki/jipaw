@@ -61,7 +61,13 @@
 #endif
 
 // ---------- URL API SERVER NEXT.JS ----------
-const char* API_URL = "https://jipaw.vercel.app/api/get-gifs";
+const char* API_URL      = "https://jipaw.vercel.app/api/get-gifs";
+const char* POKE_API_URL = "https://jipaw.vercel.app/api/device-poke";
+const char* DEVICE_API_KEY = "";      // Opsional: samakan dengan env DEVICE_API_KEY di Vercel bila diaktifkan
+
+// ---------- SETELAN POLLING PESAN JARAK JAUH ----------
+#define POKE_POLL_MENU_MS     20000   // Cek pesan baru tiap 20 dtk saat idle di Menu Utama
+#define POKE_POLL_EYES_MS     45000   // Cek pesan baru tiap 45 dtk saat di Idle Mata (mood normal)
 
 // ---------- SETELAN PROXIMITY ESP-NOW ----------
 // Semakin besar angka (mendekati 0), semakin dekat jarak yang dibutuhkan.
@@ -80,6 +86,8 @@ const char* API_URL = "https://jipaw.vercel.app/api/get-gifs";
 #if defined(DEVICE_A)
   // Device A: ESP32-C3 Super Mini (hindari GPIO2, 8, 9, 20, 21)
   #define DEVICE_NAME   "Device A (C3)"
+  #define DEVICE_ID     "device_a"
+  #define PEER_LABEL    "Device B"
   #define IS_INITIATOR  true
   #define SCREEN_W      240
   #define SCREEN_H      240
@@ -102,6 +110,8 @@ const char* API_URL = "https://jipaw.vercel.app/api/get-gifs";
 #elif defined(DEVICE_B)
   // Device B: ESP32 DevKit V1 (mengikuti skema EasyEDA)
   #define DEVICE_NAME   "Device B (DevKit)"
+  #define DEVICE_ID     "device_b"
+  #define PEER_LABEL    "Device A"
   #define IS_INITIATOR  false
   #define SCREEN_W      240
   #define SCREEN_H      280
@@ -133,7 +143,7 @@ AnimatedGIF gif;
 File gifFile;
 
 enum { EV_NONE, EV_LEFT, EV_RIGHT, EV_OK, EV_BACK, EV_TOUCH_TAP };
-enum { SC_MENU, SC_WIFI, SC_PASS, SC_WORDS, SC_EYES, SC_GIF, SC_RADAR };
+enum { SC_MENU, SC_WIFI, SC_PASS, SC_WORDS, SC_EYES, SC_GIF, SC_RADAR, SC_INBOX, SC_POKE_ALERT };
 int screen = SC_MENU;
 
 // ---------- TIPE DATA ESP-NOW (di atas fungsi pertama agar aman untuk auto-prototype Arduino IDE) ----------
@@ -167,6 +177,22 @@ struct EyeNote {
   int frek;
   int lama;
 };
+
+// ---------- TIPE DATA PESAN JARAK JAUH VIA SERVER ----------
+struct RemotePoke {
+  String id;
+  String sender;
+  String mood;
+  String message;
+};
+
+struct QuickPokePreset {
+  const char* label;
+  const char* mood;
+  const char* message;
+};
+
+enum InboxMode { INBOX_VIEW, INBOX_SEND };
 
 // ---------- MANAJEMEN MEMORI CANVAS (HEMAT RAM ESP32-C3) ----------
 int canvasH = 0;
@@ -364,11 +390,11 @@ void bootAnimation() {
   }
 }
 
-// ---------- MENU UTAMA (5 menu geser) ----------
-const int MENU_COUNT = 5;
-const char *MENU[MENU_COUNT] = {"WiFi", "Ucapan", "Idle Mata", "GIF", "Radar"};
+// ---------- MENU UTAMA (6 menu geser) ----------
+const int MENU_COUNT = 6;
+const char *MENU[MENU_COUNT] = {"WiFi", "Ucapan", "Idle Mata", "GIF", "Radar", "Pesan"};
 const uint16_t MENU_COLOR[MENU_COUNT] = {
-  ST77XX_BLUE, ST77XX_MAGENTA, ST77XX_CYAN, ST77XX_ORANGE, ST77XX_GREEN
+  ST77XX_BLUE, ST77XX_MAGENTA, ST77XX_CYAN, ST77XX_ORANGE, ST77XX_GREEN, 0xFB56
 };
 int menuIndex = 0;
 
@@ -384,7 +410,7 @@ void drawCard(Adafruit_GFX &g, int i, int offset, int baseY) {
 void drawMenuFooter() {
   tft.fillRect(0, UI_Y + 190, SCREEN_W, SCREEN_H - (UI_Y + 190), ST77XX_BLACK);
   for (int i = 0; i < MENU_COUNT; i++)
-    tft.fillCircle(70 + i * 25, UI_Y + 200, i == menuIndex ? 6 : 3, ST77XX_WHITE);
+    tft.fillCircle(58 + i * 25, UI_Y + 200, i == menuIndex ? 6 : 3, ST77XX_WHITE);
   centerText(tft, WiFi.status() == WL_CONNECTED ? "WiFi: tersambung" : "WiFi: belum", UI_Y + 216, 1, ST77XX_WHITE);
   centerText(tft, BTN_OK_PIN >= 0 ? "OK/Touch: pilih" : "Touch: OK | Tahan: Back", UI_Y + 229, 1, ST77XX_YELLOW);
 }
@@ -514,8 +540,9 @@ void chooseNetwork() {
     showMenu();
     return;
   }
-  if (chosenSsid == prefs.getString("ssid", "") &&
-      connectWifi(chosenSsid, prefs.getString("pass", ""))) {
+  String savedPass = prefs.getString("pass", "");
+  if (chosenSsid == prefs.getString("ssid", "") && savedPass.length() > 0 &&
+      connectWifi(chosenSsid, savedPass)) {
     showMenu();
     return;
   }
@@ -1959,6 +1986,421 @@ void updateGif() {
   nextFrame = start + max(wait, 10);
 }
 
+// ============================================================
+// FITUR PESAN & COLEKAN JARAK JAUH VIA SERVER (WEB <-> ESP32 A/B)
+// ============================================================
+const int QUICK_POKE_COUNT = 5;
+const QuickPokePreset QUICK_POKES[QUICK_POKE_COUNT] = {
+  { "Colek!",    "poke",  "Colek! Lagi ngapain?" },
+  { "Kangen!",   "love",  "Kangen nih! Jangan lupa chat ya" },
+  { "Semangat!", "happy", "Semangat ya hari ini, pasti bisa!" },
+  { "Ingatkan",  "hug",   "Jangan lupa makan & minum air ya" },
+  { "Ngambek!",  "angry", "Hmph! Balas chat dong!" }
+};
+
+RemotePoke lastPoke;
+String lastPokeId = "";
+unsigned long lastPokePollMs = 0;
+unsigned long lastAlertAnimMs = 0;
+int screenBeforeAlert = SC_MENU;
+InboxMode inboxMode = INBOX_VIEW;
+int inboxSendIdx = 0;
+
+uint16_t pokeMoodColor(const String &mood) {
+  if (mood == "love")  return EYE_PINK;
+  if (mood == "poke")  return ST77XX_YELLOW;
+  if (mood == "happy") return ST77XX_GREEN;
+  if (mood == "angry") return EYE_RED;
+  return ST77XX_CYAN; // hug / default
+}
+
+const char* pokeMoodTitle(const String &mood) {
+  if (mood == "love")  return "KIRIM CINTA!";
+  if (mood == "poke")  return "COLEK!";
+  if (mood == "happy") return "SEMANGAT!";
+  if (mood == "angry") return "NGAMBEK!";
+  return "PELUK!";
+}
+
+void playPokeMoodSound(const String &mood) {
+  if (mood == "love") {
+    beepHappy();
+  } else if (mood == "poke") {
+    playToneBlocking(900, 60, 15);
+    playToneBlocking(1800, 120, 25);
+    playToneBlocking(1800, 90, 0);
+  } else if (mood == "happy") {
+    beepFanfare();
+  } else if (mood == "angry") {
+    playToneBlocking(320, 110, 30);
+    playToneBlocking(260, 110, 30);
+    playToneBlocking(200, 180, 0);
+  } else {
+    playToneBlocking(880, 80, 20);
+    playToneBlocking(1175, 100, 20);
+    playToneBlocking(1319, 140, 0);
+  }
+}
+
+void drawWrappedCenterText(const String &text, int startY, int maxLines, int textSize, uint16_t color) {
+  int maxChars = (SCREEN_W - 20) / (6 * textSize);
+  if (maxChars < 6) maxChars = 6;
+  int lineHeight = 8 * textSize + 4;
+
+  String lines[6];
+  int lineCount = 0;
+  int pos = 0;
+  int len = text.length();
+
+  while (pos < len && lineCount < maxLines && lineCount < 6) {
+    while (pos < len && text[pos] == ' ') pos++;
+    if (pos >= len) break;
+
+    int nlPos = text.indexOf('\n', pos);
+    int remaining = len - pos;
+    int take = min(remaining, maxChars);
+
+    if (nlPos >= 0 && nlPos - pos <= maxChars) {
+      lines[lineCount++] = text.substring(pos, nlPos);
+      pos = nlPos + 1;
+      continue;
+    }
+
+    if (pos + take < len) {
+      int lastSpace = -1;
+      for (int i = pos + take; i > pos; i--) {
+        if (text[i] == ' ') { lastSpace = i; break; }
+      }
+      if (lastSpace > pos) {
+        lines[lineCount++] = text.substring(pos, lastSpace);
+        pos = lastSpace + 1;
+        continue;
+      }
+    }
+
+    lines[lineCount++] = text.substring(pos, pos + take);
+    pos += take;
+  }
+
+  for (int i = 0; i < lineCount; i++) {
+    lines[i].trim();
+    centerText(tft, lines[i], startY + i * lineHeight, textSize, color);
+  }
+}
+
+void drawPokeMoodArt(const String &mood, bool big, int cy) {
+  int cx = SCREEN_W / 2;
+  tft.fillRect(0, cy - 28, SCREEN_W, 56, ST77XX_BLACK);
+
+  if (mood == "love") {
+    drawHeartIcon(tft, cx, cy, big ? 20 : 16, EYE_PINK);
+    drawHeartIcon(tft, cx, cy, big ? 13 : 10, EYE_RED);
+  } else if (mood == "poke") {
+    drawBoltIcon(tft, cx, cy, big ? 22 : 17, ST77XX_YELLOW);
+    if (big) tft.drawCircle(cx, cy, 26, ST77XX_ORANGE);
+  } else if (mood == "happy") {
+    drawStarIcon(tft, cx, cy, big ? 22 : 17, ST77XX_YELLOW);
+    tft.fillCircle(cx, cy, 5, ST77XX_WHITE);
+  } else if (mood == "angry") {
+    int dx = big ? 3 : -3;
+    tft.fillRoundRect(cx - 38 + dx, cy - 16, 28, 30, 8, EYE_RED);
+    tft.fillRoundRect(cx + 10 + dx, cy - 16, 28, 30, 8, EYE_RED);
+    tft.fillTriangle(cx - 38 + dx, cy - 17, cx - 10 + dx, cy - 17, cx - 10 + dx, cy - 2, EYE_BLACK);
+    tft.fillTriangle(cx + 10 + dx, cy - 17, cx + 38 + dx, cy - 17, cx + 10 + dx, cy - 2, EYE_BLACK);
+  } else {
+    drawHeartIcon(tft, cx - 14, cy, big ? 14 : 11, ST77XX_CYAN);
+    drawHeartIcon(tft, cx + 14, cy, big ? 14 : 11, EYE_PINK);
+  }
+}
+
+void saveLastPokeToFS() {
+  File f = LittleFS.open("/last_poke.json", "w");
+  if (!f) return;
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  StaticJsonDocument<512> doc;
+#endif
+  doc["id"] = lastPoke.id;
+  doc["sender"] = lastPoke.sender;
+  doc["mood"] = lastPoke.mood;
+  doc["message"] = lastPoke.message;
+  serializeJson(doc, f);
+  f.close();
+}
+
+void loadLastPokeFromFS() {
+  if (!LittleFS.exists("/last_poke.json")) return;
+  File f = LittleFS.open("/last_poke.json", "r");
+  if (!f) return;
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  StaticJsonDocument<512> doc;
+#endif
+  if (deserializeJson(doc, f) == DeserializationError::Ok) {
+    lastPoke.id = doc["id"] | "";
+    lastPoke.sender = doc["sender"] | "";
+    lastPoke.mood = doc["mood"] | "love";
+    lastPoke.message = doc["message"] | "";
+    if (lastPoke.id.length() > 0 && lastPokeId.length() == 0) {
+      lastPokeId = lastPoke.id;
+    }
+  }
+  f.close();
+}
+
+// Mengembalikan true jika ada pesan BARU (atau forceShowLatest=true dan pesan tersedia)
+bool pollServerPoke(bool forceShowLatest) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  releaseCanvas();
+
+  String url = String(POKE_API_URL) + "?device=" + DEVICE_ID;
+  if (!forceShowLatest && lastPokeId.length() > 0) {
+    url += "&lastId=" + lastPokeId;
+  }
+
+  String payload;
+  {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setConnectTimeout(4500);
+    http.setTimeout(6000);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    if (!http.begin(client, url)) return false;
+    int httpCode = http.GET();
+    if (httpCode == HTTP_CODE_OK) {
+      payload = http.getString();
+    }
+    http.end();
+  }
+
+  if (payload.length() == 0) return false;
+
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  StaticJsonDocument<768> doc;
+#endif
+
+  if (deserializeJson(doc, payload) != DeserializationError::Ok) return false;
+
+  bool hasNew = doc["hasNew"] | false;
+  if (!hasNew || doc["poke"].isNull()) return false;
+
+  String incomingId = doc["poke"]["id"] | "";
+  String incomingMsg = doc["poke"]["message"] | "";
+  if (incomingId.length() == 0 || incomingMsg.length() == 0) return false;
+
+  bool isBrandNew = (incomingId != lastPokeId);
+  lastPoke.id = incomingId;
+  lastPoke.sender = doc["poke"]["sender"] | "Web";
+  lastPoke.mood = doc["poke"]["mood"] | "love";
+  lastPoke.message = incomingMsg;
+  lastPokeId = incomingId;
+
+  prefs.putString("lastPoke", lastPokeId);
+  saveLastPokeToFS();
+
+  Serial.printf("[POKE] Diterima (%s) dari %s: %s\n",
+                lastPoke.mood.c_str(), lastPoke.sender.c_str(), lastPoke.message.c_str());
+
+  return isBrandNew || forceShowLatest;
+}
+
+bool sendRemotePokeToPeer(int presetIdx) {
+  if (WiFi.status() != WL_CONNECTED) {
+    beepError();
+    message("WiFi Belum", "Sambung WiFi dulu", ST77XX_RED);
+    delay(1500);
+    return false;
+  }
+
+  releaseCanvas();
+  message("Mengirim", String("Ke ") + PEER_LABEL + "...", ST77XX_CYAN);
+
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  StaticJsonDocument<256> doc;
+#endif
+  doc["from"] = DEVICE_ID;
+  doc["mood"] = QUICK_POKES[presetIdx].mood;
+  doc["message"] = QUICK_POKES[presetIdx].message;
+
+  String body;
+  serializeJson(doc, body);
+
+  int httpCode = -1;
+  {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setConnectTimeout(6000);
+    http.setTimeout(10000);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    if (http.begin(client, POKE_API_URL)) {
+      http.addHeader("Content-Type", "application/json");
+      if (DEVICE_API_KEY[0] != '\0') {
+        http.addHeader("x-device-key", DEVICE_API_KEY);
+      }
+      httpCode = http.POST(body);
+      http.end();
+    }
+  }
+
+  Serial.printf("[POKE] POST ke %s -> HTTP %d\n", PEER_LABEL, httpCode);
+  if (httpCode == HTTP_CODE_OK || httpCode == HTTP_CODE_CREATED) {
+    beepConfirm();
+    message("Terkirim!", String("Ke ") + PEER_LABEL, ST77XX_GREEN);
+    delay(1200);
+    return true;
+  }
+
+  beepError();
+  message("Gagal Kirim", "HTTP " + String(httpCode), ST77XX_RED);
+  delay(1500);
+  return false;
+}
+
+void drawPokeAlertScreen() {
+  tft.fillScreen(ST77XX_BLACK);
+  uint16_t col = pokeMoodColor(lastPoke.mood);
+  centerText(tft, pokeMoodTitle(lastPoke.mood), UI_Y + 8, 2, col);
+  drawPokeMoodArt(lastPoke.mood, true, UI_Y + 60);
+  centerText(tft, "Dari: " + lastPoke.sender.substring(0, 16), UI_Y + 94, 1, ST77XX_CYAN);
+  drawWrappedCenterText(lastPoke.message, UI_Y + 112, 4, 2, ST77XX_WHITE);
+  centerText(tft, "Tap: Tutup | Kanan: Balas", UI_Y + 224, 1, ST77XX_YELLOW);
+}
+
+void showPokeAlert(int returnScreen) {
+  screenBeforeAlert = returnScreen;
+  screen = SC_POKE_ALERT;
+  lastAlertAnimMs = millis();
+  releaseCanvas();
+  drawPokeAlertScreen();
+  playPokeMoodSound(lastPoke.mood);
+}
+
+void closePokeAlert() {
+  if (screenBeforeAlert == SC_EYES) {
+    enterEyesMode();
+  } else {
+    showMenu();
+  }
+}
+
+void drawInboxScreen() {
+  tft.fillScreen(ST77XX_BLACK);
+
+  if (inboxMode == INBOX_VIEW) {
+    centerText(tft, "PESAN MASUK", UI_Y + 8, 2, EYE_PINK);
+    if (lastPoke.message.length() == 0) {
+      centerText(tft, "Belum ada pesan", UI_Y + 95, 2, ST77XX_WHITE);
+      centerText(tft, "Kirim dari Web / Teman", UI_Y + 125, 1, ST77XX_CYAN);
+    } else {
+      uint16_t col = pokeMoodColor(lastPoke.mood);
+      centerText(tft, pokeMoodTitle(lastPoke.mood), UI_Y + 34, 2, col);
+      centerText(tft, "Dari: " + lastPoke.sender.substring(0, 18), UI_Y + 58, 1, ST77XX_CYAN);
+      tft.drawFastHLine(20, UI_Y + 72, SCREEN_W - 40, 0x4208);
+      drawWrappedCenterText(lastPoke.message, UI_Y + 82, 4, 2, ST77XX_WHITE);
+    }
+    centerText(tft, "OK: Cek Baru | </>: Kirim", UI_Y + 212, 1, ST77XX_YELLOW);
+    centerText(tft, "Tahan: Kembali ke Menu", UI_Y + 226, 1, ST77XX_WHITE);
+  } else {
+    centerText(tft, "KIRIM JARAK JAUH", UI_Y + 8, 2, ST77XX_CYAN);
+    centerText(tft, String("Target: ") + PEER_LABEL, UI_Y + 30, 1, ST77XX_WHITE);
+
+    if (inboxSendIdx == QUICK_POKE_COUNT) {
+      centerText(tft, "< LIHAT INBOX >", UI_Y + 106, 2, ST77XX_YELLOW);
+      centerText(tft, "Tekan OK untuk kembali baca", UI_Y + 140, 1, ST77XX_WHITE);
+    } else {
+      const QuickPokePreset &p = QUICK_POKES[inboxSendIdx];
+      String moodStr(p.mood);
+      uint16_t col = pokeMoodColor(moodStr);
+      drawPokeMoodArt(moodStr, true, UI_Y + 68);
+      centerText(tft, "< " + String(p.label) + " >", UI_Y + 104, 2, col);
+      drawWrappedCenterText(String(p.message), UI_Y + 132, 3, 1, ST77XX_WHITE);
+    }
+
+    centerText(tft, "OK/Touch: Kirim | </>: Pilih", UI_Y + 212, 1, ST77XX_YELLOW);
+    centerText(tft, "Tahan: Kembali ke Menu", UI_Y + 226, 1, ST77XX_WHITE);
+  }
+}
+
+void openInbox(InboxMode startMode) {
+  releaseCanvas();
+  inboxMode = startMode;
+  inboxSendIdx = 0;
+  screen = SC_INBOX;
+
+  if (startMode == INBOX_VIEW && WiFi.status() == WL_CONNECTED) {
+    message("Pesan", "Memeriksa server...", EYE_PINK);
+    if (pollServerPoke(true)) {
+      playPokeMoodSound(lastPoke.mood);
+    }
+  }
+  drawInboxScreen();
+}
+
+void handleInboxEvent(int ev) {
+  if (inboxMode == INBOX_VIEW) {
+    if (ev == EV_LEFT || ev == EV_RIGHT) {
+      inboxMode = INBOX_SEND;
+      inboxSendIdx = 0;
+      beepClick();
+      drawInboxScreen();
+    } else if (ev == EV_OK) {
+      beepClick();
+      if (WiFi.status() == WL_CONNECTED) {
+        message("Pesan", "Memeriksa server...", EYE_PINK);
+        if (pollServerPoke(true)) {
+          playPokeMoodSound(lastPoke.mood);
+        }
+      } else {
+        beepError();
+        message("WiFi Belum", "Sambung WiFi dulu", ST77XX_RED);
+        delay(1200);
+      }
+      drawInboxScreen();
+    }
+  } else {
+    int totalItems = QUICK_POKE_COUNT + 1;
+    if (ev == EV_LEFT) {
+      inboxSendIdx = (inboxSendIdx - 1 + totalItems) % totalItems;
+      beepClick();
+      drawInboxScreen();
+    } else if (ev == EV_RIGHT) {
+      inboxSendIdx = (inboxSendIdx + 1) % totalItems;
+      beepClick();
+      drawInboxScreen();
+    } else if (ev == EV_OK) {
+      if (inboxSendIdx == QUICK_POKE_COUNT) {
+        inboxMode = INBOX_VIEW;
+        beepClick();
+        drawInboxScreen();
+      } else {
+        sendRemotePokeToPeer(inboxSendIdx);
+        drawInboxScreen();
+      }
+    }
+  }
+}
+
+void maybePollRemotePoke(unsigned long intervalMs, int currentScreen) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  unsigned long now = millis();
+  if (now - lastPokePollMs < intervalMs) return;
+  lastPokePollMs = now;
+
+  if (pollServerPoke(false)) {
+    if (currentScreen == SC_EYES) closeEyesMode();
+    showPokeAlert(currentScreen);
+  }
+}
+
 // ---------- SETUP & LOOP ----------
 void setup() {
   Serial.begin(115200);
@@ -1988,8 +2430,10 @@ void setup() {
   prefs.begin("wifi", false);
   currentUrlGif1 = prefs.getString("url1", "");
   currentUrlGif2 = prefs.getString("url2", "");
+  lastPokeId = prefs.getString("lastPoke", "");
   encounterCount = (uint16_t)prefs.getUInt("meets", 0);
   comboCount = (uint16_t)prefs.getUInt("combos", 0);
+  loadLastPokeFromFS();
 
   WiFi.mode(WIFI_STA);
 #if defined(DEVICE_A)
@@ -2011,6 +2455,11 @@ void setup() {
       message("Tersambung!", ssid, ST77XX_GREEN);
       delay(900);
       syncGifsWithServer();
+      lastPokePollMs = millis();
+      if (pollServerPoke(false)) {
+        showPokeAlert(SC_MENU);
+        return;
+      }
     }
   }
   showMenu();
@@ -2021,6 +2470,11 @@ void loop() {
   int ev = readEvent();
 
   if (ev == EV_BACK && screen != SC_MENU) {
+    if (screen == SC_POKE_ALERT) {
+      beepBack();
+      closePokeAlert();
+      return;
+    }
     if (screen == SC_EYES) closeEyesMode();
     beepBack();
     if (screen == SC_GIF) gif.close();
@@ -2048,9 +2502,13 @@ void loop() {
           enterEyesMode();
         } else if (menuIndex == 3) {
           openGif();
-        } else {
+        } else if (menuIndex == 4) {
           openRadar();
+        } else {
+          openInbox(INBOX_VIEW);
         }
+      } else {
+        maybePollRemotePoke(POKE_POLL_MENU_MS, SC_MENU);
       }
       break;
 
@@ -2078,6 +2536,9 @@ void loop() {
         setEyeMood(EYE_KAGET, 1500);
       }
       updateEyes();
+      if (eyeMood == EYE_NORMAL && !eyeHolding && eyeMelody == nullptr) {
+        maybePollRemotePoke(POKE_POLL_EYES_MS, SC_EYES);
+      }
       break;
 
     case SC_GIF:
@@ -2093,6 +2554,27 @@ void loop() {
 
     case SC_RADAR:
       updateRadar(ev);
+      break;
+
+    case SC_INBOX:
+      if (navEv != EV_NONE) handleInboxEvent(navEv);
+      break;
+
+    case SC_POKE_ALERT:
+      if (navEv == EV_RIGHT) {
+        beepClick();
+        openInbox(INBOX_SEND);
+      } else if (navEv == EV_OK || navEv == EV_LEFT) {
+        beepClick();
+        closePokeAlert();
+      } else {
+        unsigned long now = millis();
+        if (now - lastAlertAnimMs >= 280) {
+          lastAlertAnimMs = now;
+          bool big = ((now / 280) % 2 == 0);
+          drawPokeMoodArt(lastPoke.mood, big, UI_Y + 60);
+        }
+      }
       break;
   }
 }

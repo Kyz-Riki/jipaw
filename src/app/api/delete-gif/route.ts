@@ -68,6 +68,7 @@ async function handleDelete(request: Request) {
       { headers: NO_STORE_HEADERS }
     );
   } catch (error: unknown) {
+    console.error('[DELETE /api/delete-gif] Failed to delete gif:', error);
     return NextResponse.json(
       { error: getErrorMessage(error, 'Gagal menghapus GIF.') },
       { status: 500, headers: NO_STORE_HEADERS }

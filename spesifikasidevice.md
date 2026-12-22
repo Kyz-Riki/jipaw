@@ -89,9 +89,9 @@ Pin mengikuti skema EasyEDA.
 | TFT | SDA (= MOSI) | D23 (GPIO23) | SPI data |
 | TFT | SCL (= SCK) | D18 (GPIO18) | SPI clock |
 | TFT | 3V3 / GND | 3V3 / GND | |
-| Button PB1 (BTN1) | kaki 1 / kaki 2 | D25 / GND | `INPUT_PULLUP`, mulai scan |
-| Button PB2 (BTN2) | kaki 1 / kaki 2 | D26 / GND | `INPUT_PULLUP`, batal scan |
-| Button PB3 | kaki 1 / kaki 2 | D27 / GND | belum dipakai di kode |
+| Button PB1 (KANAN) | kaki 1 / kaki 2 | D25 / GND | `INPUT_PULLUP`, tombol kanan (`BTN_RIGHT_PIN`) |
+| Button PB2 (KIRI) | kaki 1 / kaki 2 | D26 / GND | `INPUT_PULLUP`, tombol kiri (`BTN_LEFT_PIN`) |
+| Button PB3 (OK/BACK) | kaki 1 / kaki 2 | D27 / GND | `INPUT_PULLUP`, tap=OK / tahan=BACK (`BTN_OK_PIN`) |
 | Touch | SIG | D33 (GPIO33) | aktif HIGH |
 | Touch | VCC / GND | 3V3 / GND | |
 | Buzzer (via transistor) | basis Q1 lewat R1 1K | D13 (GPIO13) | |

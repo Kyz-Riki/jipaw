@@ -69,6 +69,7 @@ export async function POST(request: Request) {
       { headers: NO_STORE_HEADERS }
     );
   } catch (error: unknown) {
+    console.error('[POST /api/set-slot] Failed to update slot:', error);
     return NextResponse.json(
       { error: getErrorMessage(error, 'Gagal memperbarui slot GIF.') },
       { status: 500, headers: NO_STORE_HEADERS }

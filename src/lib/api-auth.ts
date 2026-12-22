@@ -58,17 +58,56 @@ export function isValidGifBuffer(bytes: Uint8Array): boolean {
   return header === 'GIF87a' || header === 'GIF89a';
 }
 
-export function getErrorMessage(error: unknown, fallback = 'Terjadi kesalahan pada server.'): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
+function extractNetworkReason(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null) return null;
+
+  const record = error as {
+    details?: unknown;
+    cause?: unknown;
+    code?: unknown;
+  };
+
+  if (typeof record.cause === 'object' && record.cause !== null) {
+    const cause = record.cause as { code?: unknown; message?: unknown };
+    if (typeof cause.code === 'string' && cause.code) return cause.code;
+    if (typeof cause.message === 'string' && cause.message) {
+      const codeMatch = cause.message.match(/\b(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET|EAI_AGAIN|UND_ERR_[A-Z_]+|CERT_[A-Z_]+)\b/);
+      if (codeMatch) return codeMatch[1];
+    }
   }
-  if (
+
+  if (typeof record.details === 'string' && record.details) {
+    const codeMatch = record.details.match(/\b(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET|EAI_AGAIN|UND_ERR_[A-Z_]+|CERT_[A-Z_]+)\b/);
+    if (codeMatch) return codeMatch[1];
+  }
+
+  if (typeof record.code === 'string' && record.code) {
+    return record.code;
+  }
+
+  return null;
+}
+
+export function getErrorMessage(error: unknown, fallback = 'Terjadi kesalahan pada server.'): string {
+  let rawMessage: string | null = null;
+
+  if (error instanceof Error && error.message) {
+    rawMessage = error.message;
+  } else if (
     typeof error === 'object' &&
     error !== null &&
     'message' in error &&
-    typeof (error as { message: unknown }).message === 'string'
+    typeof (error as { message: unknown }).message === 'string' &&
+    (error as { message: string }).message
   ) {
-    return (error as { message: string }).message;
+    rawMessage = (error as { message: string }).message;
   }
-  return fallback;
+
+  if (rawMessage && /fetch failed/i.test(rawMessage)) {
+    const reason = extractNetworkReason(error);
+    const reasonSuffix = reason ? ` (${reason})` : '';
+    return `Gagal terhubung ke server Supabase${reasonSuffix}. Pastikan project Supabase sedang aktif (tidak di-pause) dan NEXT_PUBLIC_SUPABASE_URL di environment sudah benar.`;
+  }
+
+  return rawMessage || fallback;
 }

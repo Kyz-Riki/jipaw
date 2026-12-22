@@ -19,6 +19,7 @@ export async function GET() {
       { headers: NO_STORE_HEADERS }
     );
   } catch (error: unknown) {
+    console.error('[GET /api/gifs] Failed to fetch gifs:', error);
     return NextResponse.json(
       { error: getErrorMessage(error, 'Gagal mengambil daftar GIF.') },
       { status: 500, headers: NO_STORE_HEADERS }
