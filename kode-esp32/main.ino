@@ -61,8 +61,9 @@
 #endif
 
 // ---------- URL API SERVER NEXT.JS ----------
-const char* API_URL      = "https://jipaw.vercel.app/api/get-gifs";
-const char* POKE_API_URL = "https://jipaw.vercel.app/api/device-poke";
+const char* API_URL       = "https://jipaw.vercel.app/api/get-gifs";
+const char* POKE_API_URL  = "https://jipaw.vercel.app/api/device-poke";
+const char* WORDS_API_URL = "https://jipaw.vercel.app/api/words";
 const char* DEVICE_API_KEY = "";      // Opsional: samakan dengan env DEVICE_API_KEY di Vercel bila diaktifkan
 
 // ---------- SETELAN POLLING PESAN JARAK JAUH ----------
@@ -178,12 +179,18 @@ struct EyeNote {
   int lama;
 };
 
-// ---------- TIPE DATA PESAN JARAK JAUH VIA SERVER ----------
+// ---------- TIPE DATA PESAN JARAK JAUH & CUSTOM UCAPAN ----------
 struct RemotePoke {
   String id;
   String sender;
   String mood;
+  String melody;
   String message;
+};
+
+struct CustomWord {
+  String text;
+  String melody;
 };
 
 struct QuickPokePreset {
@@ -268,6 +275,83 @@ void beepFanfare() {
   playToneBlocking(1319, 65, 15);
   playToneBlocking(1568, 65, 15);
   playToneBlocking(2093, 140, 0);
+}
+
+// ---------- MELODI SPESIAL 8-BIT NON-BLOCKING (UCAPAN & PESAN) ----------
+const EyeNote MELODY_BIRTHDAY[] = {
+  {523, 180}, {0, 40}, {523, 120}, {587, 260}, {523, 260}, {698, 260}, {659, 420}, {0, 100},
+  {523, 180}, {0, 40}, {523, 120}, {587, 260}, {523, 260}, {784, 260}, {698, 460}, {0, 0}
+};
+const EyeNote MELODY_TWINKLE[] = {
+  {523, 190}, {0, 30}, {523, 190}, {0, 30}, {784, 190}, {0, 30}, {784, 190}, {0, 30},
+  {880, 190}, {0, 30}, {880, 190}, {0, 30}, {784, 380}, {0, 70},
+  {698, 190}, {0, 30}, {698, 190}, {0, 30}, {659, 190}, {0, 30}, {659, 190}, {0, 30},
+  {587, 190}, {0, 30}, {587, 190}, {0, 30}, {523, 400}, {0, 0}
+};
+const EyeNote MELODY_ROMANTIC[] = {
+  {659, 230}, {587, 230}, {523, 230}, {494, 230},
+  {440, 230}, {392, 230}, {440, 230}, {494, 230},
+  {523, 180}, {659, 180}, {784, 180}, {1047, 420}, {0, 0}
+};
+const EyeNote MELODY_VICTORY[] = {
+  {523, 110}, {659, 110}, {784, 110}, {1047, 200}, {0, 40},
+  {784, 120}, {1047, 360}, {0, 0}
+};
+const EyeNote MELODY_LULLABY[] = {
+  {659, 190}, {0, 30}, {659, 190}, {784, 380}, {0, 60},
+  {659, 190}, {0, 30}, {659, 190}, {784, 380}, {0, 60},
+  {659, 180}, {784, 180}, {1047, 260}, {988, 220}, {880, 240}, {784, 400}, {0, 0}
+};
+
+const EyeNote *activeMelody = nullptr;
+unsigned long activeMelodyEnd = 0;
+
+void stopActiveMelody() {
+  activeMelody = nullptr;
+  stopBuzzerNow();
+}
+
+void playCurrentActiveNote() {
+  if (!activeMelody) return;
+  buzzerActive = false;
+  if (activeMelody->frek > 0) {
+    tone(BUZZER_PIN, activeMelody->frek);
+  } else {
+    stopBuzzerNow();
+  }
+  activeMelodyEnd = millis() + activeMelody->lama;
+}
+
+void updateActiveMelody() {
+  if (!activeMelody || (long)(millis() - activeMelodyEnd) < 0) return;
+  activeMelody++;
+  if (activeMelody->lama == 0) {
+    stopActiveMelody();
+  } else {
+    playCurrentActiveNote();
+  }
+}
+
+const char* melodyDisplayLabel(const String &name) {
+  if (name == "birthday") return "Happy Birthday";
+  if (name == "twinkle")  return "Twinkle Star";
+  if (name == "romantic") return "Melodi Manis";
+  if (name == "victory")  return "Fanfare Game";
+  if (name == "lullaby")  return "Pengantar Tidur";
+  return "";
+}
+
+bool startNamedMelody(const String &name) {
+  const EyeNote *seq = nullptr;
+  if (name == "birthday")      seq = MELODY_BIRTHDAY;
+  else if (name == "twinkle")  seq = MELODY_TWINKLE;
+  else if (name == "romantic") seq = MELODY_ROMANTIC;
+  else if (name == "victory")  seq = MELODY_VICTORY;
+  else if (name == "lullaby")  seq = MELODY_LULLABY;
+  if (!seq) return false;
+  activeMelody = seq;
+  playCurrentActiveNote();
+  return true;
 }
 
 // ---------- INPUT: TOMBOL + SENSOR SENTUH (TTP223) ----------
@@ -362,6 +446,52 @@ void centerText(Adafruit_GFX &g, String s, int y, int size, uint16_t color) {
   g.setTextWrap(false);
   g.setCursor((g.width() - (int)s.length() * 6 * size) / 2, y);
   g.print(s);
+}
+
+void drawWrappedTextOn(Adafruit_GFX &g, const String &text, int startY, int maxLines, int textSize, uint16_t color) {
+  int maxChars = (g.width() - 20) / (6 * textSize);
+  if (maxChars < 6) maxChars = 6;
+  int lineHeight = 8 * textSize + 4;
+
+  String lines[6];
+  int lineCount = 0;
+  int pos = 0;
+  int len = text.length();
+
+  while (pos < len && lineCount < maxLines && lineCount < 6) {
+    while (pos < len && text[pos] == ' ') pos++;
+    if (pos >= len) break;
+
+    int nlPos = text.indexOf('\n', pos);
+    int remaining = len - pos;
+    int take = min(remaining, maxChars);
+
+    if (nlPos >= 0 && nlPos - pos <= maxChars) {
+      lines[lineCount++] = text.substring(pos, nlPos);
+      pos = nlPos + 1;
+      continue;
+    }
+
+    if (pos + take < len) {
+      int lastSpace = -1;
+      for (int i = pos + take; i > pos; i--) {
+        if (text[i] == ' ') { lastSpace = i; break; }
+      }
+      if (lastSpace > pos) {
+        lines[lineCount++] = text.substring(pos, lastSpace);
+        pos = lastSpace + 1;
+        continue;
+      }
+    }
+
+    lines[lineCount++] = text.substring(pos, pos + take);
+    pos += take;
+  }
+
+  for (int i = 0; i < lineCount; i++) {
+    lines[i].trim();
+    centerText(g, lines[i], startY + i * lineHeight, textSize, color);
+  }
 }
 
 void message(String a, String b, uint16_t color) {
@@ -570,48 +700,189 @@ void passwordEvent(int ev) {
   drawPassword();
 }
 
-// ---------- UCAPAN ----------
-const char *WORDS[] = {"Selamat pagi!", "Semangat ya!", "Jangan lupa\nminum air", "Kamu hebat!", "Istirahat dulu"};
-const int WORD_COUNT = sizeof(WORDS) / sizeof(WORDS[0]);
+// ---------- UCAPAN (CUSTOM DARI WEB + MELODI 8-BIT + OFFLINE LITTLEFS) ----------
+const char *DEFAULT_WORDS[] = {
+  "Selamat pagi!",
+  "Semangat ya!",
+  "Jangan lupa\nminum air",
+  "Kamu hebat!",
+  "Istirahat dulu"
+};
+const int DEFAULT_WORD_COUNT = sizeof(DEFAULT_WORDS) / sizeof(DEFAULT_WORDS[0]);
+
+const int MAX_CUSTOM_WORDS = 16;
+CustomWord customWords[MAX_CUSTOM_WORDS];
+int customWordCount = 0;
+bool wordsSyncedOnce = false;
 int wordIndex = 0, typed = 0;
 unsigned long typeTimer = 0;
 
+int getWordCount() {
+  return customWordCount > 0 ? customWordCount : DEFAULT_WORD_COUNT;
+}
+
+String getWordText(int idx) {
+  if (customWordCount > 0) {
+    return customWords[idx % customWordCount].text;
+  }
+  return String(DEFAULT_WORDS[idx % DEFAULT_WORD_COUNT]);
+}
+
+String getWordMelody(int idx) {
+  if (customWordCount > 0) {
+    return customWords[idx % customWordCount].melody;
+  }
+  return "none";
+}
+
+void saveWordsToFS() {
+  File f = LittleFS.open("/words.json", "w");
+  if (!f) return;
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  DynamicJsonDocument doc(2048);
+#endif
+  JsonArray arr = doc.to<JsonArray>();
+  for (int i = 0; i < customWordCount; i++) {
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+    JsonObject obj = arr.add<JsonObject>();
+#else
+    JsonObject obj = arr.createNestedObject();
+#endif
+    obj["t"] = customWords[i].text;
+    obj["m"] = customWords[i].melody;
+  }
+  serializeJson(doc, f);
+  f.close();
+}
+
+void loadWordsFromFS() {
+  customWordCount = 0;
+  if (!LittleFS.exists("/words.json")) return;
+  File f = LittleFS.open("/words.json", "r");
+  if (!f) return;
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  DynamicJsonDocument doc(2048);
+#endif
+  if (deserializeJson(doc, f) == DeserializationError::Ok && doc.is<JsonArray>()) {
+    for (JsonObject obj : doc.as<JsonArray>()) {
+      if (customWordCount >= MAX_CUSTOM_WORDS) break;
+      String txt = obj["t"] | "";
+      if (txt.length() == 0) continue;
+      customWords[customWordCount].text = txt;
+      customWords[customWordCount].melody = obj["m"] | "none";
+      customWordCount++;
+    }
+  }
+  f.close();
+}
+
+bool syncWordsWithServer() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  releaseCanvas();
+
+  String url = String(WORDS_API_URL) + "?device=" + DEVICE_ID;
+  String payload;
+  {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setConnectTimeout(5000);
+    http.setTimeout(8000);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    if (!http.begin(client, url)) return false;
+    int httpCode = http.GET();
+    Serial.printf("[WORDS] GET %d\n", httpCode);
+    if (httpCode == HTTP_CODE_OK) payload = http.getString();
+    http.end();
+  }
+  if (payload.length() == 0) return false;
+
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  DynamicJsonDocument doc(3072);
+#endif
+  if (deserializeJson(doc, payload) != DeserializationError::Ok) return false;
+  if (doc["tableMissing"] | false) return false;
+
+  JsonArray arr = doc["data"].as<JsonArray>();
+  customWordCount = 0;
+  for (JsonObject item : arr) {
+    if (customWordCount >= MAX_CUSTOM_WORDS) break;
+    String txt = item["text"] | "";
+    if (txt.length() == 0) continue;
+    customWords[customWordCount].text = txt;
+    customWords[customWordCount].melody = item["melody"] | "none";
+    customWordCount++;
+  }
+  saveWordsToFS();
+  wordsSyncedOnce = true;
+  if (wordIndex >= getWordCount()) wordIndex = 0;
+  Serial.printf("[WORDS] Tersimpan %d ucapan custom\n", customWordCount);
+  return true;
+}
+
+void drawWordsChrome() {
+  tft.fillScreen(ST77XX_BLACK);
+  String counter = String(wordIndex + 1) + "/" + String(getWordCount());
+  centerText(tft, "UCAPAN " + counter, UI_Y + 12, 2, ST77XX_MAGENTA);
+  const char* melLabel = melodyDisplayLabel(getWordMelody(wordIndex));
+  if (melLabel[0] != '\0') {
+    centerText(tft, String("~ ") + melLabel + " ~", UI_Y + 38, 1, ST77XX_CYAN);
+  }
+  centerText(tft, "OK: Sync/Putar | </>: Ganti", UI_Y + 212, 1, ST77XX_YELLOW);
+  centerText(tft, "Tahan: Kembali ke Menu", UI_Y + 226, 1, ST77XX_WHITE);
+}
+
 void drawTyped() {
-  String full = WORDS[wordIndex];
+  String full = getWordText(wordIndex);
   String part = full.substring(0, typed);
-  int split = part.indexOf('\n');
 
   if (ensureCanvas()) {
     canvas->fillScreen(ST77XX_BLACK);
-    if (split < 0) {
-      centerText(*canvas, part, 50, 2, ST77XX_YELLOW);
-    } else {
-      centerText(*canvas, part.substring(0, split), 35, 2, ST77XX_YELLOW);
-      centerText(*canvas, part.substring(split + 1), 65, 2, ST77XX_YELLOW);
-    }
+    drawWrappedTextOn(*canvas, part, 24, 4, 2, ST77XX_YELLOW);
     tft.drawRGBBitmap(0, UI_Y + 60, canvas->getBuffer(), SCREEN_W, 120);
   } else {
     tft.fillRect(0, UI_Y + 60, SCREEN_W, 120, ST77XX_BLACK);
-    if (split < 0) {
-      centerText(tft, part, UI_Y + 110, 2, ST77XX_YELLOW);
-    } else {
-      centerText(tft, part.substring(0, split), UI_Y + 95, 2, ST77XX_YELLOW);
-      centerText(tft, part.substring(split + 1), UI_Y + 125, 2, ST77XX_YELLOW);
-    }
+    drawWrappedTextOn(tft, part, UI_Y + 84, 4, 2, ST77XX_YELLOW);
   }
+}
+
+void startCurrentWord() {
+  stopActiveMelody();
+  if (wordIndex >= getWordCount()) wordIndex = 0;
+  typed = 0;
+  typeTimer = millis();
+  drawWordsChrome();
+  String mel = getWordMelody(wordIndex);
+  if (mel != "none" && mel.length() > 0) {
+    startNamedMelody(mel);
+  }
+}
+
+void openWords() {
+  screen = SC_WORDS;
+  if (!wordsSyncedOnce && WiFi.status() == WL_CONNECTED) {
+    message("Ucapan", "Memeriksa server...", ST77XX_MAGENTA);
+    syncWordsWithServer();
+  }
+  startCurrentWord();
 }
 
 void updateWords() {
   unsigned long now = millis();
-  int len = strlen(WORDS[wordIndex]);
-  if (typed < len && now - typeTimer > 90) {
+  int len = getWordText(wordIndex).length();
+  if (typed < len && now - typeTimer > 80) {
     typed++;
     typeTimer = now;
     drawTyped();
-  } else if (typed >= len && now - typeTimer > 2500) {
-    wordIndex = (wordIndex + 1) % WORD_COUNT;
-    typed = 0;
-    typeTimer = now;
+  } else if (typed >= len && activeMelody == nullptr && now - typeTimer > 2800) {
+    wordIndex = (wordIndex + 1) % getWordCount();
+    startCurrentWord();
   }
 }
 
@@ -1861,7 +2132,7 @@ void syncGifsWithServer() {
     http.setConnectTimeout(8000);
     http.setTimeout(15000);
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    if (!http.begin(client, API_URL)) return;
+    if (!http.begin(client, String(API_URL) + "?device=" + DEVICE_ID)) return;
     int httpCode = http.GET();
     Serial.printf("GET API: %d\n", httpCode);
     if (httpCode == HTTP_CODE_OK) payload = http.getString();
@@ -2043,49 +2314,7 @@ void playPokeMoodSound(const String &mood) {
 }
 
 void drawWrappedCenterText(const String &text, int startY, int maxLines, int textSize, uint16_t color) {
-  int maxChars = (SCREEN_W - 20) / (6 * textSize);
-  if (maxChars < 6) maxChars = 6;
-  int lineHeight = 8 * textSize + 4;
-
-  String lines[6];
-  int lineCount = 0;
-  int pos = 0;
-  int len = text.length();
-
-  while (pos < len && lineCount < maxLines && lineCount < 6) {
-    while (pos < len && text[pos] == ' ') pos++;
-    if (pos >= len) break;
-
-    int nlPos = text.indexOf('\n', pos);
-    int remaining = len - pos;
-    int take = min(remaining, maxChars);
-
-    if (nlPos >= 0 && nlPos - pos <= maxChars) {
-      lines[lineCount++] = text.substring(pos, nlPos);
-      pos = nlPos + 1;
-      continue;
-    }
-
-    if (pos + take < len) {
-      int lastSpace = -1;
-      for (int i = pos + take; i > pos; i--) {
-        if (text[i] == ' ') { lastSpace = i; break; }
-      }
-      if (lastSpace > pos) {
-        lines[lineCount++] = text.substring(pos, lastSpace);
-        pos = lastSpace + 1;
-        continue;
-      }
-    }
-
-    lines[lineCount++] = text.substring(pos, pos + take);
-    pos += take;
-  }
-
-  for (int i = 0; i < lineCount; i++) {
-    lines[i].trim();
-    centerText(tft, lines[i], startY + i * lineHeight, textSize, color);
-  }
+  drawWrappedTextOn(tft, text, startY, maxLines, textSize, color);
 }
 
 void drawPokeMoodArt(const String &mood, bool big, int cy) {
@@ -2124,6 +2353,7 @@ void saveLastPokeToFS() {
   doc["id"] = lastPoke.id;
   doc["sender"] = lastPoke.sender;
   doc["mood"] = lastPoke.mood;
+  doc["melody"] = lastPoke.melody;
   doc["message"] = lastPoke.message;
   serializeJson(doc, f);
   f.close();
@@ -2142,6 +2372,7 @@ void loadLastPokeFromFS() {
     lastPoke.id = doc["id"] | "";
     lastPoke.sender = doc["sender"] | "";
     lastPoke.mood = doc["mood"] | "love";
+    lastPoke.melody = doc["melody"] | "default";
     lastPoke.message = doc["message"] | "";
     if (lastPoke.id.length() > 0 && lastPokeId.length() == 0) {
       lastPokeId = lastPoke.id;
@@ -2198,6 +2429,7 @@ bool pollServerPoke(bool forceShowLatest) {
   lastPoke.id = incomingId;
   lastPoke.sender = doc["poke"]["sender"] | "Web";
   lastPoke.mood = doc["poke"]["mood"] | "love";
+  lastPoke.melody = doc["poke"]["melody"] | "default";
   lastPoke.message = incomingMsg;
   lastPokeId = incomingId;
 
@@ -2275,16 +2507,23 @@ void drawPokeAlertScreen() {
   centerText(tft, "Tap: Tutup | Kanan: Balas", UI_Y + 224, 1, ST77XX_YELLOW);
 }
 
+void playPokeNotificationAudio() {
+  if (!startNamedMelody(lastPoke.melody)) {
+    playPokeMoodSound(lastPoke.mood);
+  }
+}
+
 void showPokeAlert(int returnScreen) {
   screenBeforeAlert = returnScreen;
   screen = SC_POKE_ALERT;
   lastAlertAnimMs = millis();
   releaseCanvas();
   drawPokeAlertScreen();
-  playPokeMoodSound(lastPoke.mood);
+  playPokeNotificationAudio();
 }
 
 void closePokeAlert() {
+  stopActiveMelody();
   if (screenBeforeAlert == SC_EYES) {
     enterEyesMode();
   } else {
@@ -2339,7 +2578,7 @@ void openInbox(InboxMode startMode) {
   if (startMode == INBOX_VIEW && WiFi.status() == WL_CONNECTED) {
     message("Pesan", "Memeriksa server...", EYE_PINK);
     if (pollServerPoke(true)) {
-      playPokeMoodSound(lastPoke.mood);
+      playPokeNotificationAudio();
     }
   }
   drawInboxScreen();
@@ -2348,16 +2587,18 @@ void openInbox(InboxMode startMode) {
 void handleInboxEvent(int ev) {
   if (inboxMode == INBOX_VIEW) {
     if (ev == EV_LEFT || ev == EV_RIGHT) {
+      stopActiveMelody();
       inboxMode = INBOX_SEND;
       inboxSendIdx = 0;
       beepClick();
       drawInboxScreen();
     } else if (ev == EV_OK) {
+      stopActiveMelody();
       beepClick();
       if (WiFi.status() == WL_CONNECTED) {
         message("Pesan", "Memeriksa server...", EYE_PINK);
         if (pollServerPoke(true)) {
-          playPokeMoodSound(lastPoke.mood);
+          playPokeNotificationAudio();
         }
       } else {
         beepError();
@@ -2434,6 +2675,7 @@ void setup() {
   encounterCount = (uint16_t)prefs.getUInt("meets", 0);
   comboCount = (uint16_t)prefs.getUInt("combos", 0);
   loadLastPokeFromFS();
+  loadWordsFromFS();
 
   WiFi.mode(WIFI_STA);
 #if defined(DEVICE_A)
@@ -2455,6 +2697,7 @@ void setup() {
       message("Tersambung!", ssid, ST77XX_GREEN);
       delay(900);
       syncGifsWithServer();
+      syncWordsWithServer();
       lastPokePollMs = millis();
       if (pollServerPoke(false)) {
         showPokeAlert(SC_MENU);
@@ -2467,9 +2710,11 @@ void setup() {
 
 void loop() {
   updateBuzzer();
+  updateActiveMelody();
   int ev = readEvent();
 
   if (ev == EV_BACK && screen != SC_MENU) {
+    stopActiveMelody();
     if (screen == SC_POKE_ALERT) {
       beepBack();
       closePokeAlert();
@@ -2495,9 +2740,7 @@ void loop() {
         beepConfirm();
         if (menuIndex == 0) openWifi();
         else if (menuIndex == 1) {
-          screen = SC_WORDS;
-          typed = 0;
-          tft.fillScreen(ST77XX_BLACK);
+          openWords();
         } else if (menuIndex == 2) {
           enterEyesMode();
         } else if (menuIndex == 3) {
@@ -2524,9 +2767,18 @@ void loop() {
 
     case SC_WORDS:
       if (navEv == EV_LEFT || navEv == EV_RIGHT) {
-        wordIndex = (wordIndex + (navEv == EV_RIGHT ? 1 : WORD_COUNT - 1)) % WORD_COUNT;
-        typed = 0;
+        int totalW = getWordCount();
+        wordIndex = (wordIndex + (navEv == EV_RIGHT ? 1 : totalW - 1)) % totalW;
         beepClick();
+        startCurrentWord();
+      } else if (navEv == EV_OK) {
+        stopActiveMelody();
+        beepClick();
+        if (WiFi.status() == WL_CONNECTED) {
+          message("Ucapan", "Sync dari server...", ST77XX_MAGENTA);
+          syncWordsWithServer();
+        }
+        startCurrentWord();
       }
       updateWords();
       break;
@@ -2562,6 +2814,7 @@ void loop() {
 
     case SC_POKE_ALERT:
       if (navEv == EV_RIGHT) {
+        stopActiveMelody();
         beepClick();
         openInbox(INBOX_SEND);
       } else if (navEv == EV_OK || navEv == EV_LEFT) {

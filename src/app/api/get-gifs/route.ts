@@ -1,11 +1,18 @@
 import { connection, NextResponse } from 'next/server';
 import { getErrorMessage, NO_STORE_HEADERS } from '@/lib/api-auth';
+import { parseDeviceId, recordDeviceHeartbeat } from '@/lib/device-presence';
 import { getSupabaseClient } from '@/lib/supabase';
 
-export async function GET() {
+export async function GET(request: Request) {
   await connection();
 
   try {
+    const url = new URL(request.url);
+    const device = parseDeviceId(url.searchParams.get('device'));
+    if (device) {
+      await recordDeviceHeartbeat(device, 'sync_gifs');
+    }
+
     const supabase = getSupabaseClient();
     const { data, error } = await supabase
       .from('gifs')

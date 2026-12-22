@@ -235,9 +235,11 @@ export function GifComparisonPreview({
                   </div>
                 </div>
                 <p className="text-[11px] text-[#78716c] text-right">
-                  {processedResult.passthrough
-                    ? 'File asli langsung dipakai (sudah sesuai opsi)'
-                    : `Selesai diproses di browser dalam ${processedResult.processingTimeMs} ms`}
+                  {processedResult.convertedFromStaticImage
+                    ? `Foto dikonversi ke GIF 1 frame di browser (${processedResult.processingTimeMs} ms) — tips: aktifkan Dithering agar gradasi foto makin halus`
+                    : processedResult.passthrough
+                      ? 'File asli langsung dipakai (sudah sesuai opsi)'
+                      : `Selesai diproses di browser dalam ${processedResult.processingTimeMs} ms`}
                 </p>
               </div>
             )}

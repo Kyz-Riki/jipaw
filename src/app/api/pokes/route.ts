@@ -1,5 +1,7 @@
 import { connection, NextResponse } from 'next/server';
 import { getErrorMessage, NO_STORE_HEADERS, verifyAdminPin } from '@/lib/api-auth';
+import { isMissingColumnError } from '@/lib/device-presence';
+import { isValidPokeMelody } from '@/lib/melodies';
 import {
   isMissingPokesTableError,
   isValidPokeMood,
@@ -14,11 +16,24 @@ export async function GET() {
 
   try {
     const supabase = getSupabaseClient();
-    const { data, error } = await supabase
+    const firstTry = await supabase
       .from('pokes')
-      .select('id, sender, target, mood, message, delivered_a_at, delivered_b_at, created_at')
+      .select('id, sender, target, mood, melody, message, delivered_a_at, delivered_b_at, created_at')
       .order('created_at', { ascending: false })
       .limit(30);
+
+    let data: unknown[] | null = firstTry.data;
+    let error = firstTry.error;
+
+    if (error && isMissingColumnError(error, 'melody')) {
+      const fallback = await supabase
+        .from('pokes')
+        .select('id, sender, target, mood, message, delivered_a_at, delivered_b_at, created_at')
+        .order('created_at', { ascending: false })
+        .limit(30);
+      data = fallback.data;
+      error = fallback.error;
+    }
 
     if (error) {
       if (isMissingPokesTableError(error)) {
@@ -57,6 +72,7 @@ export async function POST(request: Request) {
       sender?: unknown;
       target?: unknown;
       mood?: unknown;
+      melody?: unknown;
       message?: unknown;
     };
 
@@ -88,12 +104,33 @@ export async function POST(request: Request) {
       );
     }
 
+    const melody = body.melody ?? 'default';
+    if (!isValidPokeMelody(melody)) {
+      return NextResponse.json(
+        { error: 'Pilihan melodi tidak valid.' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
     const supabaseAdmin = getSupabaseAdmin();
-    const { data, error } = await supabaseAdmin
+    const firstInsert = await supabaseAdmin
       .from('pokes')
-      .insert([{ sender, target, mood, message }])
-      .select('id, sender, target, mood, message, delivered_a_at, delivered_b_at, created_at')
+      .insert([{ sender, target, mood, melody, message }])
+      .select('id, sender, target, mood, melody, message, delivered_a_at, delivered_b_at, created_at')
       .single();
+
+    let data: unknown = firstInsert.data;
+    let error = firstInsert.error;
+
+    if (error && isMissingColumnError(error, 'melody')) {
+      const fallbackInsert = await supabaseAdmin
+        .from('pokes')
+        .insert([{ sender, target, mood, message }])
+        .select('id, sender, target, mood, message, delivered_a_at, delivered_b_at, created_at')
+        .single();
+      data = fallbackInsert.data;
+      error = fallbackInsert.error;
+    }
 
     if (error) {
       if (isMissingPokesTableError(error)) {

@@ -10,13 +10,22 @@ import {
   Heart,
   LoaderCircle,
   MessageSquareHeart,
+  Music,
   RefreshCw,
   Send,
   Sparkles,
   Trash2,
   TriangleAlert,
+  Volume2,
   Zap,
 } from 'lucide-react';
+import {
+  getMelodyMeta,
+  MELODY_CATALOG,
+  playBrowserMelodyPreview,
+  type PokeMelody,
+  type SpecialMelody,
+} from '@/lib/melodies';
 import type { PokeMood, PokeRecord, PokeTarget } from '@/lib/pokes';
 import type { FeedbackState } from './types';
 
@@ -79,6 +88,7 @@ const POKES_SQL_SNIPPET = `create table if not exists public.pokes (
   sender text not null default 'Web',
   target text not null default 'all' check (target in ('all', 'device_a', 'device_b')),
   mood text not null default 'love' check (mood in ('love', 'poke', 'happy', 'angry', 'hug')),
+  melody text not null default 'default' check (melody in ('default', 'birthday', 'twinkle', 'romantic', 'victory', 'lullaby')),
   message text not null,
   delivered_a_at timestamptz,
   delivered_b_at timestamptz,
@@ -140,6 +150,7 @@ export function RemotePokePanel({
   const [sender, setSender] = useState('');
   const [target, setTarget] = useState<PokeTarget>('all');
   const [mood, setMood] = useState<PokeMood>('love');
+  const [melody, setMelody] = useState<PokeMelody>('default');
   const [message, setMessage] = useState('');
 
   const [sending, setSending] = useState(false);
@@ -250,6 +261,7 @@ export function RemotePokePanel({
           sender: trimmedSender || 'Web',
           target,
           mood,
+          melody,
           message: trimmedMessage,
         }),
       });
@@ -416,6 +428,56 @@ export function RemotePokePanel({
           </div>
         </div>
 
+        {/* Pilihan Melodi Spesial 8-Bit */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label className="block text-xs font-semibold uppercase tracking-wider text-[#a8a29e] flex items-center gap-1.5">
+              <Music className="w-3.5 h-3.5 text-[#d97706]" />
+              4. Melodi Buzzer 8-Bit (Opsional)
+            </label>
+            {melody !== 'default' && (
+              <button
+                type="button"
+                onClick={() => playBrowserMelodyPreview(melody as SpecialMelody)}
+                className="inline-flex items-center gap-1 text-xs bg-[#1c1917] hover:bg-[#44403c] border border-[#44403c] text-[#fbbf24] px-2.5 py-1 rounded-lg cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                Dengar Preview
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMelody('default')}
+              className={`text-xs px-2.5 py-1.5 rounded-lg border transition-colors cursor-pointer ${
+                melody === 'default'
+                  ? 'bg-[#78350f] border-[#d97706] text-[#fef3c7] font-semibold'
+                  : 'bg-[#1c1917] border-[#44403c] text-[#d6d3d1] hover:border-[#78716c]'
+              }`}
+            >
+              Default Mood
+            </button>
+            {MELODY_CATALOG.map((item) => {
+              const active = melody === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setMelody(item.id)}
+                  className={`text-xs px-2.5 py-1.5 rounded-lg border transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#78350f] border-[#d97706] text-[#fef3c7] font-semibold'
+                      : 'bg-[#1c1917] border-[#44403c] text-[#d6d3d1] hover:border-[#78716c]'
+                  }`}
+                >
+                  ♪ {item.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         {/* Pesan & Quick Presets */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
@@ -423,7 +485,7 @@ export function RemotePokePanel({
               htmlFor="poke-message-input"
               className="block text-xs font-semibold uppercase tracking-wider text-[#a8a29e]"
             >
-              4. Isi Pesan (Tampil di Layar ESP32)
+              5. Isi Pesan (Tampil di Layar ESP32)
             </label>
             <span className="text-xs text-[#a8a29e]">{message.length}/120</span>
           </div>
@@ -560,6 +622,7 @@ export function RemotePokePanel({
             {pokes.map((poke) => {
               const moodMeta =
                 MOOD_OPTIONS.find((m) => m.value === poke.mood) ?? MOOD_OPTIONS[0];
+              const melodyMeta = getMelodyMeta(poke.melody);
               const isBusy = busyPokeId === poke.id;
               const isConfirming = confirmDeleteId === poke.id;
 
@@ -576,6 +639,19 @@ export function RemotePokePanel({
                         <MoodIcon mood={poke.mood} className="w-3 h-3" />
                         {moodMeta.label}
                       </span>
+                      {melodyMeta && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            playBrowserMelodyPreview(melodyMeta.id as SpecialMelody)
+                          }
+                          title="Dengar preview melodi"
+                          className="inline-flex items-center gap-1 text-[11px] bg-[#78350f]/50 hover:bg-[#92400e]/60 border border-[#d97706]/60 text-[#fef3c7] px-2 py-0.5 rounded-full cursor-pointer"
+                        >
+                          <Volume2 className="w-3 h-3" />
+                          {melodyMeta.label}
+                        </button>
+                      )}
                       <span className="text-xs font-semibold text-[#e7e5e4]">
                         Dari: {poke.sender}
                       </span>

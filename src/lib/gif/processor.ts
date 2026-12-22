@@ -69,7 +69,34 @@ export interface ProcessedGifResult {
   processed: GifStats;
   exceedsMaxFileSize: boolean;
   passthrough: boolean;
+  convertedFromStaticImage: boolean;
   processingTimeMs: number;
+}
+
+export interface PreloadedMediaData {
+  buffer: ArrayBuffer;
+  metadata: GifMetadata;
+  isStaticImage: boolean;
+}
+
+export function isGifFile(file: File): boolean {
+  return (
+    file.type === 'image/gif' || file.name.toLowerCase().endsWith('.gif')
+  );
+}
+
+export function isSupportedMediaFile(file: File): boolean {
+  if (isGifFile(file)) return true;
+  const lower = file.name.toLowerCase();
+  return (
+    file.type === 'image/png' ||
+    file.type === 'image/jpeg' ||
+    file.type === 'image/webp' ||
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.webp')
+  );
 }
 
 export class GifValidationError extends Error {
@@ -151,7 +178,7 @@ function buildFramePlan(
 }
 
 function drawResizedFrame(
-  srcCanvas: HTMLCanvasElement,
+  srcImage: CanvasImageSource,
   dstCtx: CanvasRenderingContext2D,
   srcW: number,
   srcH: number,
@@ -167,7 +194,7 @@ function drawResizedFrame(
   dstCtx.imageSmoothingQuality = 'high';
 
   if (mode === 'fill') {
-    dstCtx.drawImage(srcCanvas, 0, 0, srcW, srcH, 0, 0, dstW, dstH);
+    dstCtx.drawImage(srcImage, 0, 0, srcW, srcH, 0, 0, dstW, dstH);
     return;
   }
 
@@ -177,7 +204,7 @@ function drawResizedFrame(
     const drawH = Math.max(1, Math.round(srcH * scale));
     const dx = Math.floor((dstW - drawW) / 2);
     const dy = Math.floor((dstH - drawH) / 2);
-    dstCtx.drawImage(srcCanvas, 0, 0, srcW, srcH, dx, dy, drawW, drawH);
+    dstCtx.drawImage(srcImage, 0, 0, srcW, srcH, dx, dy, drawW, drawH);
     return;
   }
 
@@ -187,20 +214,54 @@ function drawResizedFrame(
   const cropH = dstH / scale;
   const sx = (srcW - cropW) / 2;
   const sy = (srcH - cropH) / 2;
-  dstCtx.drawImage(srcCanvas, sx, sy, cropW, cropH, 0, 0, dstW, dstH);
+  dstCtx.drawImage(srcImage, sx, sy, cropW, cropH, 0, 0, dstW, dstH);
+}
+
+function loadImageElementFromFile(file: File): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new GifValidationError('INVALID_GIF', 'Gagal membaca file gambar. Pastikan file PNG/JPG/WebP tidak rusak.'));
+    };
+    img.src = objectUrl;
+  });
 }
 
 /**
- * Inspect original GIF file metadata on the client without decoding pixels.
+ * Inspect original GIF or static image (PNG/JPG/WebP) metadata on the client.
  */
-export async function readGifFileMetadata(file: File): Promise<{
-  buffer: ArrayBuffer;
-  metadata: GifMetadata;
-}> {
+export async function readGifFileMetadata(file: File): Promise<PreloadedMediaData> {
+  if (!isGifFile(file)) {
+    const img = await loadImageElementFromFile(file);
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (width <= 0 || height <= 0) {
+      throw new GifValidationError('INVALID_GIF', 'Dimensi gambar tidak valid.');
+    }
+    return {
+      buffer: new ArrayBuffer(0),
+      isStaticImage: true,
+      metadata: {
+        width,
+        height,
+        frameCount: 1,
+        delaysMs: [100],
+        totalDurationMs: 100,
+        loopCount: 0,
+      },
+    };
+  }
+
   const buffer = await file.arrayBuffer();
   try {
     const metadata = inspectGifMetadata(buffer);
-    return { buffer, metadata };
+    return { buffer, metadata, isStaticImage: false };
   } catch (err) {
     throw new GifValidationError(
       'INVALID_GIF',
@@ -210,8 +271,9 @@ export async function readGifFileMetadata(file: File): Promise<{
 }
 
 /**
- * Process a GIF file completely on the client device (browser):
+ * Process a GIF or static photo (PNG/JPG/WebP) completely on the client device:
  * - Auto resize to custom ESP32 screen pixels (cover / contain / fill)
+ * - Auto convert static photo -> 1-frame GIF89a
  * - Frame limiting (downsample / truncate / reject)
  * - Palette color compression + optional Floyd-Steinberg dithering
  * - Max file size check
@@ -219,7 +281,7 @@ export async function readGifFileMetadata(file: File): Promise<{
 export async function processGifInBrowser(
   file: File,
   options: GifProcessOptions,
-  preloaded?: { buffer: ArrayBuffer; metadata: GifMetadata }
+  preloaded?: PreloadedMediaData
 ): Promise<ProcessedGifResult> {
   const startTime = performance.now();
 
@@ -252,7 +314,8 @@ export async function processGifInBrowser(
     }
   }
 
-  const { buffer, metadata } = preloaded ?? (await readGifFileMetadata(file));
+  const { buffer, metadata, isStaticImage } =
+    preloaded ?? (await readGifFileMetadata(file));
 
   const originalStats: GifStats = {
     width: metadata.width,
@@ -268,6 +331,73 @@ export async function processGifInBrowser(
   const targetHeight = options.enableResize
     ? Math.round(options.targetHeight)
     : metadata.height;
+
+  // Jalur konversi Foto Statis (PNG/JPG/WebP) -> GIF 1 Frame untuk ESP32
+  if (isStaticImage) {
+    const img = await loadImageElementFromFile(file);
+    const dstCanvas = document.createElement('canvas');
+    dstCanvas.width = targetWidth;
+    dstCanvas.height = targetHeight;
+    const dstCtx = dstCanvas.getContext('2d', { willReadFrequently: true });
+
+    if (!dstCtx) {
+      throw new Error('Browser tidak mendukung Canvas 2D untuk memproses foto.');
+    }
+
+    drawResizedFrame(
+      img,
+      dstCtx,
+      metadata.width,
+      metadata.height,
+      targetWidth,
+      targetHeight,
+      options.resizeMode,
+      options.backgroundColor
+    );
+
+    const resizedImageData = dstCtx.getImageData(0, 0, targetWidth, targetHeight);
+    const encodedBytes = encodeGif(
+      [{ rgba: resizedImageData.data, delayMs: 100 }],
+      {
+        width: targetWidth,
+        height: targetHeight,
+        maxColors: options.maxColors,
+        dither: options.dither,
+        loopCount: 0,
+      }
+    );
+
+    const arrayBuffer = encodedBytes.buffer.slice(
+      encodedBytes.byteOffset,
+      encodedBytes.byteOffset + encodedBytes.byteLength
+    ) as ArrayBuffer;
+
+    const baseName =
+      file.name.replace(/\.(gif|png|jpe?g|webp)$/i, '') || 'photo';
+    const outputFileName = `${baseName}_${targetWidth}x${targetHeight}_photo.gif`;
+    const outputFile = new File([arrayBuffer], outputFileName, { type: 'image/gif' });
+
+    const exceedsMaxFileSize =
+      options.enableMaxFileSize &&
+      options.maxFileSizeKb > 0 &&
+      outputFile.size > options.maxFileSizeKb * 1024;
+
+    return {
+      file: outputFile,
+      original: originalStats,
+      processed: {
+        width: targetWidth,
+        height: targetHeight,
+        frameCount: 1,
+        sizeBytes: outputFile.size,
+        durationMs: 100,
+      },
+      exceedsMaxFileSize,
+      passthrough: false,
+      convertedFromStaticImage: true,
+      processingTimeMs: Math.round(performance.now() - startTime),
+    };
+  }
 
   const framePlan = buildFramePlan(
     metadata.delaysMs,
@@ -295,6 +425,7 @@ export async function processGifInBrowser(
       processed: originalStats,
       exceedsMaxFileSize,
       passthrough: true,
+      convertedFromStaticImage: false,
       processingTimeMs: Math.round(performance.now() - startTime),
     };
   }
@@ -392,6 +523,7 @@ export async function processGifInBrowser(
     },
     exceedsMaxFileSize,
     passthrough: false,
+    convertedFromStaticImage: false,
     processingTimeMs: Math.round(performance.now() - startTime),
   };
 }

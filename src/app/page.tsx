@@ -8,38 +8,40 @@ import {
   Image as ImageIcon,
   LoaderCircle,
   MessageSquareHeart,
+  Music,
   SlidersHorizontal,
   TriangleAlert,
   Upload,
   X,
 } from 'lucide-react';
-import type { GifMetadata } from '@/lib/gif/decoder';
 import {
   DEFAULT_GIF_OPTIONS,
   formatFileSize,
+  isSupportedMediaFile,
   processGifInBrowser,
   readGifFileMetadata,
   type GifProcessOptions,
   type GifStats,
+  type PreloadedMediaData,
   type ProcessedGifResult,
 } from '@/lib/gif/processor';
 import { AdminPinBar } from '@/components/gif-manager/AdminPinBar';
+import { CustomWordsPanel } from '@/components/gif-manager/CustomWordsPanel';
+import { DeviceStatusBar } from '@/components/gif-manager/DeviceStatusBar';
 import { GifComparisonPreview } from '@/components/gif-manager/GifComparisonPreview';
 import { GifUploaderOptions } from '@/components/gif-manager/GifUploaderOptions';
 import { RemotePokePanel } from '@/components/gif-manager/RemotePokePanel';
 import { SavedGifGallery } from '@/components/gif-manager/SavedGifGallery';
 import type { FeedbackState, GifItem } from '@/components/gif-manager/types';
 
-interface PreloadedGifCache {
+interface PreloadedGifCache extends PreloadedMediaData {
   file: File;
-  buffer: ArrayBuffer;
-  metadata: GifMetadata;
 }
 
 const PIN_STORAGE_KEY = 'esp32_gif_admin_pin';
 
 export default function Home() {
-  const [activeTab, setActiveTab] = useState<'gif' | 'poke'>('gif');
+  const [activeTab, setActiveTab] = useState<'gif' | 'poke' | 'words'>('gif');
   const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [originalPreviewUrl, setOriginalPreviewUrl] = useState<string | null>(null);
   const [originalMetadata, setOriginalMetadata] = useState<GifStats | null>(null);
@@ -229,6 +231,7 @@ export default function Home() {
           const result = await processGifInBrowser(sourceFile, options, {
             buffer: preloaded.buffer,
             metadata: preloaded.metadata,
+            isStaticImage: preloaded.isStaticImage,
           });
 
           if (processRunIdRef.current !== currentRunId) return;
@@ -277,10 +280,8 @@ export default function Home() {
       return;
     }
 
-    const isGif =
-      selected.type === 'image/gif' || selected.name.toLowerCase().endsWith('.gif');
-    if (!isGif) {
-      setProcessError('Hanya file berformat .gif yang didukung.');
+    if (!isSupportedMediaFile(selected)) {
+      setProcessError('Format yang didukung: .GIF, .PNG, .JPG, .JPEG, atau .WebP.');
       return;
     }
 
@@ -486,6 +487,8 @@ export default function Home() {
         </span>
       </header>
 
+      <DeviceStatusBar />
+
       <AdminPinBar
         pinRequired={pinRequired}
         adminPin={adminPin}
@@ -495,7 +498,7 @@ export default function Home() {
       />
 
       {/* Mode Switcher Tabs */}
-      <nav className="mb-6 grid grid-cols-2 gap-2 bg-[#292524] p-1.5 rounded-xl border border-[#44403c]">
+      <nav className="mb-6 grid grid-cols-1 sm:grid-cols-3 gap-2 bg-[#292524] p-1.5 rounded-xl border border-[#44403c]">
         <button
           type="button"
           onClick={() => setActiveTab('gif')}
@@ -506,7 +509,7 @@ export default function Home() {
           }`}
         >
           <ImageIcon className="w-4 h-4" />
-          <span>Manajer GIF (2 Slot)</span>
+          <span>GIF &amp; Foto (2 Slot)</span>
         </button>
         <button
           type="button"
@@ -518,12 +521,31 @@ export default function Home() {
           }`}
         >
           <MessageSquareHeart className="w-4 h-4" />
-          <span>Kirim Pesan Jarak Jauh</span>
+          <span>Pesan Jarak Jauh</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('words')}
+          className={`flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
+            activeTab === 'words'
+              ? 'bg-[#78350f] text-[#fef3c7] border border-[#d97706]'
+              : 'text-[#a8a29e] hover:text-[#e7e5e4]'
+          }`}
+        >
+          <Music className="w-4 h-4" />
+          <span>Ucapan &amp; Melodi</span>
         </button>
       </nav>
 
       {activeTab === 'poke' ? (
         <RemotePokePanel
+          pinRequired={pinRequired}
+          pinVerified={pinVerified}
+          getWriteHeaders={getWriteHeaders}
+          onUnauthorized={handleUnauthorizedResponse}
+        />
+      ) : activeTab === 'words' ? (
+        <CustomWordsPanel
           pinRequired={pinRequired}
           pinVerified={pinVerified}
           getWriteHeaders={getWriteHeaders}
@@ -566,7 +588,7 @@ export default function Home() {
 
           <div className="md:col-span-2 space-y-2">
             <label className="block text-xs font-semibold uppercase tracking-wider text-[#a8a29e]">
-              2. Pilih File GIF
+              2. Pilih File GIF atau Foto (PNG / JPG / WebP)
             </label>
             <div
               onDragOver={(e) => {
@@ -584,7 +606,7 @@ export default function Home() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/gif"
+                accept="image/gif,image/png,image/jpeg,image/webp"
                 onChange={(e) => handleSelectFile(e.target.files?.[0] ?? null)}
                 className="hidden"
                 id="gif-file-input"
@@ -596,9 +618,9 @@ export default function Home() {
                 >
                   <ImageIcon className="w-5 h-5 text-[#d97706] shrink-0" />
                   <span>
-                    Klik untuk pilih file{' '}
-                    <strong className="text-[#e7e5e4]">.GIF</strong> atau drag &amp; drop
-                    ke sini
+                    Klik untuk pilih{' '}
+                    <strong className="text-[#e7e5e4]">.GIF</strong> atau{' '}
+                    <strong className="text-[#e7e5e4]">Foto (.PNG/.JPG/.WebP)</strong> atau drag &amp; drop
                   </span>
                 </label>
               ) : (

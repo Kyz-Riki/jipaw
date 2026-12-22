@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import { connection, NextResponse } from 'next/server';
 import { getErrorMessage, NO_STORE_HEADERS } from '@/lib/api-auth';
 import {
+  isMissingColumnError,
+  parseDeviceId,
+  recordDeviceHeartbeat,
+} from '@/lib/device-presence';
+import { isValidPokeMelody } from '@/lib/melodies';
+import {
   isMissingPokesTableError,
   isValidPokeMood,
   sanitizeEspText,
@@ -35,22 +41,46 @@ export async function GET(request: Request) {
 
   try {
     const url = new URL(request.url);
-    const rawDevice = url.searchParams.get('device')?.trim() ?? '';
+    const device = parseDeviceId(url.searchParams.get('device'));
     const lastId = url.searchParams.get('lastId')?.trim() ?? '';
 
-    const device =
-      rawDevice === 'device_a' || rawDevice === 'device_b' ? rawDevice : null;
+    // Catat heartbeat online setiap kali ESP32 polling (bahkan bila tidak ada pesan baru)
+    await recordDeviceHeartbeat(device, 'poll_poke');
 
     const allowedTargets = device ? ['all', device] : ['all', 'device_a', 'device_b'];
 
     const supabase = getSupabaseClient();
-    const { data, error } = await supabase
+    const firstQuery = await supabase
       .from('pokes')
-      .select('id, sender, target, mood, message, delivered_a_at, delivered_b_at, created_at')
+      .select('id, sender, target, mood, melody, message, delivered_a_at, delivered_b_at, created_at')
       .in('target', allowedTargets)
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
+
+    let data: {
+      id: string;
+      sender: string;
+      target: string;
+      mood: string;
+      melody?: string;
+      message: string;
+      delivered_a_at: string | null;
+      delivered_b_at: string | null;
+    } | null = firstQuery.data;
+    let error = firstQuery.error;
+
+    if (error && isMissingColumnError(error, 'melody')) {
+      const fallback = await supabase
+        .from('pokes')
+        .select('id, sender, target, mood, message, delivered_a_at, delivered_b_at, created_at')
+        .in('target', allowedTargets)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      data = fallback.data;
+      error = fallback.error;
+    }
 
     if (error) {
       if (isMissingPokesTableError(error)) {
@@ -105,6 +135,7 @@ export async function GET(request: Request) {
           id: data.id,
           sender: data.sender,
           mood: data.mood,
+          melody: data.melody ?? 'default',
           message: data.message,
           target: data.target,
         },
@@ -122,7 +153,6 @@ export async function GET(request: Request) {
 
 /**
  * Allows one ESP32 to remotely poke/reply to the other ESP32 over the internet.
- * Body: { from: "device_a" | "device_b", mood: "love"|"poke"|"happy"|"angry"|"hug", message: "..." }
  */
 export async function POST(request: Request) {
   const keyError = verifyOptionalDeviceKey(request);
@@ -132,10 +162,11 @@ export async function POST(request: Request) {
     const body = (await request.json()) as {
       from?: unknown;
       mood?: unknown;
+      melody?: unknown;
       message?: unknown;
     };
 
-    const from = body.from === 'device_a' || body.from === 'device_b' ? body.from : null;
+    const from = parseDeviceId(typeof body.from === 'string' ? body.from : null);
     if (!from) {
       return NextResponse.json(
         { error: 'Field from harus device_a atau device_b.' },
@@ -143,10 +174,20 @@ export async function POST(request: Request) {
       );
     }
 
+    await recordDeviceHeartbeat(from, 'send_poke');
+
     const mood = body.mood ?? 'poke';
     if (!isValidPokeMood(mood)) {
       return NextResponse.json(
         { error: 'Mood tidak valid.' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const melody = body.melody ?? 'default';
+    if (!isValidPokeMelody(melody)) {
+      return NextResponse.json(
+        { error: 'Melodi tidak valid.' },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
@@ -164,16 +205,29 @@ export async function POST(request: Request) {
     const target = from === 'device_a' ? 'device_b' : 'device_a';
 
     const supabaseAdmin = getSupabaseAdmin();
-    const { data, error } = await supabaseAdmin
+    const firstInsert = await supabaseAdmin
       .from('pokes')
-      .insert([{ sender, target, mood, message }])
+      .insert([{ sender, target, mood, melody, message }])
       .select('id, sender, target, mood, message')
       .single();
+
+    let data = firstInsert.data;
+    let error = firstInsert.error;
+
+    if (error && isMissingColumnError(error, 'melody')) {
+      const fallbackInsert = await supabaseAdmin
+        .from('pokes')
+        .insert([{ sender, target, mood, message }])
+        .select('id, sender, target, mood, message')
+        .single();
+      data = fallbackInsert.data;
+      error = fallbackInsert.error;
+    }
 
     if (error) throw error;
 
     return NextResponse.json(
-      { success: true, id: data.id, target: data.target },
+      { success: true, id: data?.id, target: data?.target },
       { status: 201, headers: NO_STORE_HEADERS }
     );
   } catch (error: unknown) {

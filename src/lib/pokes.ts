@@ -1,3 +1,5 @@
+import type { PokeMelody } from './melodies';
+
 export const POKE_TARGETS = ['all', 'device_a', 'device_b'] as const;
 export type PokeTarget = (typeof POKE_TARGETS)[number];
 
@@ -9,6 +11,7 @@ export interface PokeRecord {
   sender: string;
   target: PokeTarget;
   mood: PokeMood;
+  melody?: PokeMelody;
   message: string;
   delivered_a_at: string | null;
   delivered_b_at: string | null;
