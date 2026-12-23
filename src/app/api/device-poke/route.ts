@@ -6,6 +6,7 @@ import {
   parseDeviceId,
   recordDeviceHeartbeat,
 } from '@/lib/device-presence';
+import { getDeviceOwnerName } from '@/lib/devices';
 import { isValidPokeMelody } from '@/lib/melodies';
 import {
   isMissingPokesTableError,
@@ -201,7 +202,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const sender = from === 'device_a' ? 'Device A' : 'Device B';
+    const sender = getDeviceOwnerName(from);
     const target = from === 'device_a' ? 'device_b' : 'device_a';
 
     const supabaseAdmin = getSupabaseAdmin();

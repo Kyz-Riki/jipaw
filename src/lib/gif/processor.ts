@@ -13,12 +13,12 @@ export interface Esp32Preset {
 }
 
 export const ESP32_SCREEN_PRESETS: Esp32Preset[] = [
+  { id: '240x240', label: '240×240', desc: 'Riki (Device A • 1.3")', width: 240, height: 240 },
+  { id: '240x280', label: '240×280', desc: 'Ziva (Device B • 1.69")', width: 240, height: 280 },
   { id: '128x64', label: '128×64', desc: 'OLED SSD1306', width: 128, height: 64 },
   { id: '128x128', label: '128×128', desc: 'TFT ST7735', width: 128, height: 128 },
   { id: '128x160', label: '128×160', desc: 'TFT ST7735', width: 128, height: 160 },
   { id: '160x128', label: '160×128', desc: 'ST7735 Landscape', width: 160, height: 128 },
-  { id: '240x240', label: '240×240', desc: 'ST7789 1.3" (Device A) / GC9A01', width: 240, height: 240 },
-  { id: '240x280', label: '240×280', desc: 'ST7789 1.69" (Device B)', width: 240, height: 280 },
   { id: '240x320', label: '240×320', desc: 'TFT ILI9341', width: 240, height: 320 },
   { id: '320x240', label: '320×240', desc: 'ILI9341 Landscape', width: 320, height: 240 },
 ];

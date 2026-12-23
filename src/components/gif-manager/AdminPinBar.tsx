@@ -43,7 +43,7 @@ export function AdminPinBar({
   };
 
   return (
-    <div className="mb-6 bg-[#292524] border border-[#d97706]/50 rounded-xl p-4">
+    <div className="mb-4 sm:mb-5 bg-[#292524] border border-[#d97706]/50 rounded-2xl p-3.5 sm:p-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-start gap-2.5">
           {pinVerified ? (
@@ -57,8 +57,8 @@ export function AdminPinBar({
             </p>
             <p className="text-xs text-[#a8a29e]">
               {pinVerified
-                ? 'PIN tersimpan di sesi browser ini untuk upload, ubah slot, dan hapus GIF.'
-                : 'Server memerlukan ADMIN_PIN untuk mengupload, mengubah slot, atau menghapus GIF.'}
+                ? 'PIN tersimpan di sesi browser ini untuk semua aksi ubah/kirim.'
+                : 'Masukkan ADMIN_PIN untuk mengupload, mengubah slot, atau mengirim pesan.'}
             </p>
           </div>
         </div>
@@ -71,13 +71,13 @@ export function AdminPinBar({
               setError(null);
               onClearPin();
             }}
-            className="self-start sm:self-auto inline-flex items-center gap-1.5 text-xs bg-[#1c1917] hover:bg-[#44403c] border border-[#44403c] px-3 py-1.5 rounded-lg text-[#d6d3d1] cursor-pointer"
+            className="w-full sm:w-auto min-h-[42px] inline-flex items-center justify-center gap-1.5 text-xs bg-[#1c1917] hover:bg-[#44403c] border border-[#44403c] px-3.5 py-2 rounded-xl text-[#d6d3d1] cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
             Kunci Kembali
           </button>
         ) : (
-          <form onSubmit={handleVerify} className="flex items-center gap-2">
+          <form onSubmit={handleVerify} className="flex items-center gap-2 w-full sm:w-auto">
             <input
               type="password"
               value={inputPin}
@@ -85,18 +85,18 @@ export function AdminPinBar({
                 setInputPin(e.target.value);
                 if (error) setError(null);
               }}
-              placeholder="Masukkan Admin PIN..."
-              className="bg-[#1c1917] border border-[#44403c] focus:border-[#d97706] focus:outline-none rounded-lg px-3 py-1.5 text-sm text-[#e7e5e4] w-44 sm:w-52"
+              placeholder="Admin PIN..."
+              className="flex-1 sm:w-48 min-h-[44px] bg-[#1c1917] border border-[#44403c] focus:border-[#d97706] focus:outline-none rounded-xl px-3 py-2 text-base sm:text-sm text-[#e7e5e4]"
             />
             <button
               type="submit"
               disabled={verifying}
-              className="inline-flex items-center gap-1.5 bg-[#78350f] hover:bg-[#92400e] disabled:opacity-50 text-[#fef3c7] px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 bg-[#78350f] hover:bg-[#92400e] disabled:opacity-50 text-[#fef3c7] px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer shrink-0"
             >
               {verifying ? (
-                <LoaderCircle className="w-3.5 h-3.5 animate-spin" />
+                <LoaderCircle className="w-4 h-4 animate-spin" />
               ) : (
-                <Check className="w-3.5 h-3.5" />
+                <Check className="w-4 h-4" />
               )}
               Buka
             </button>
