@@ -85,10 +85,14 @@ const char* DEVICE_API_KEY = "";      // Opsional: samakan dengan env DEVICE_API
 
 // ---------- KONFIGURASI HARDWARE PER PERANGKAT ----------
 #if defined(DEVICE_A)
-  // Device A: ESP32-C3 Super Mini (hindari GPIO2, 8, 9, 20, 21)
-  #define DEVICE_NAME   "Device A (C3)"
+  // Device A: Riki — ESP32-C3 Super Mini (hindari GPIO2, 8, 9, 20, 21)
+  #define OWNER_NAME    "Riki"
+  #define OWNER_UPPER   "RIKI"
+  #define DEVICE_NAME   "Riki (Device A)"
   #define DEVICE_ID     "device_a"
-  #define PEER_LABEL    "Device B"
+  #define PEER_LABEL    "Ziva"
+  #define PEER_UPPER    "ZIVA"
+  #define BOOT_ACCENT   ST77XX_CYAN
   #define IS_INITIATOR  true
   #define SCREEN_W      240
   #define SCREEN_H      240
@@ -109,10 +113,14 @@ const char* DEVICE_API_KEY = "";      // Opsional: samakan dengan env DEVICE_API
   // Peer MAC: Device B (30:76:f5:f0:5a:e0)
   const uint8_t PEER_MAC[6] = {0x30, 0x76, 0xF5, 0xF0, 0x5A, 0xE0};
 #elif defined(DEVICE_B)
-  // Device B: ESP32 DevKit V1 (mengikuti skema EasyEDA)
-  #define DEVICE_NAME   "Device B (DevKit)"
+  // Device B: Ziva — ESP32 DevKit V1 (mengikuti skema EasyEDA)
+  #define OWNER_NAME    "Ziva"
+  #define OWNER_UPPER   "ZIVA"
+  #define DEVICE_NAME   "Ziva (Device B)"
   #define DEVICE_ID     "device_b"
-  #define PEER_LABEL    "Device A"
+  #define PEER_LABEL    "Riki"
+  #define PEER_UPPER    "RIKI"
+  #define BOOT_ACCENT   0xFB56
   #define IS_INITIATOR  false
   #define SCREEN_W      240
   #define SCREEN_H      280
@@ -505,17 +513,17 @@ void bootAnimation() {
   tft.fillScreen(ST77XX_BLACK);
   beepBoot();
   for (int r = 4; r <= 60; r += 4) {
-    tft.drawCircle(SCREEN_W / 2, UI_Y + 90, r, ST77XX_CYAN);
+    tft.drawCircle(SCREEN_W / 2, UI_Y + 90, r, BOOT_ACCENT);
     delay(25);
     tft.drawCircle(SCREEN_W / 2, UI_Y + 90, r, ST77XX_BLACK);
   }
-  tft.fillCircle(95, UI_Y + 90, 18, ST77XX_CYAN);
-  tft.fillCircle(145, UI_Y + 90, 18, ST77XX_CYAN);
-  centerText(tft, "HALO!", UI_Y + 135, 3, ST77XX_WHITE);
+  tft.fillCircle(95, UI_Y + 90, 18, BOOT_ACCENT);
+  tft.fillCircle(145, UI_Y + 90, 18, BOOT_ACCENT);
+  centerText(tft, String("HALO ") + OWNER_UPPER + "!", UI_Y + 135, 3, ST77XX_WHITE);
   centerText(tft, DEVICE_NAME, UI_Y + 168, 1, ST77XX_YELLOW);
   tft.drawRoundRect(40, UI_Y + 190, 160, 14, 6, ST77XX_WHITE);
   for (int w = 0; w <= 156; w += 4) {
-    tft.fillRect(42, UI_Y + 192, w, 10, ST77XX_CYAN);
+    tft.fillRect(42, UI_Y + 192, w, 10, BOOT_ACCENT);
     delay(20);
   }
 }
@@ -1343,7 +1351,7 @@ uint16_t rssiToColor(int rssi, bool peerVisible) {
 void drawRadarStaticFrame() {
   tft.fillScreen(ST77XX_BLACK);
   centerText(tft, "RADAR ESP-NOW", UI_Y + 8, 2, ST77XX_GREEN);
-  centerText(tft, IS_INITIATOR ? "Device A (Kiri)" : "Device B (Kanan)", UI_Y + 28, 1, ST77XX_WHITE);
+  centerText(tft, IS_INITIATOR ? "Riki (Kiri)" : "Ziva (Kanan)", UI_Y + 28, 1, ST77XX_WHITE);
   int cx = SCREEN_W / 2;
   int cy = UI_Y + 106;
   tft.drawCircle(cx, cy, 62, 0x2104);
@@ -1360,7 +1368,7 @@ void drawRadarStatusBar(bool peerVisible) {
   tft.fillRect(0, UI_Y + 174, SCREEN_W, 48, ST77XX_BLACK);
   uint16_t col = rssiToColor(avgRssi, peerVisible);
 
-  String statusText = "Mencari teman...";
+  String statusText = String("Mencari ") + PEER_LABEL + "...";
   if (peerVisible) {
     if (avgRssi >= RSSI_NEAR_THRESHOLD) statusText = "SANGAT DEKAT!";
     else if (avgRssi >= -65) statusText = "Mendekat...";
@@ -1467,7 +1475,7 @@ void startReunion(uint16_t countValue) {
   duetNextDue = false;
 
   tft.fillScreen(ST77XX_BLACK);
-  centerText(tft, "KETEMU!", UI_Y + 14, 3, ST77XX_MAGENTA);
+  centerText(tft, String("KETEMU ") + PEER_UPPER + "!", UI_Y + 14, 3, ST77XX_MAGENTA);
   String sub = "Ke-" + String(encounterCount) + "  Lv." + String(calcFriendshipLevel(encounterCount));
   centerText(tft, sub, UI_Y + 192, 2, ST77XX_YELLOW);
   centerText(tft, "Saling menyapa...", UI_Y + 218, 1, ST77XX_CYAN);
@@ -1540,7 +1548,7 @@ void drawConnectedHeader() {
   centerText(tft, "TERHUBUNG", UI_Y + 6, 2, ST77XX_GREEN);
   String info = "Kirim: < " + String(OBJ_NAMES[selectedObj]) + " >";
   centerText(tft, info, UI_Y + 28, 1, ST77XX_YELLOW);
-  String sideHint = IS_INITIATOR ? "Sisi Kiri --> Teman" : "Teman <-- Sisi Kanan";
+  String sideHint = IS_INITIATOR ? "Riki (Kiri) --> Ziva" : "Riki <-- Ziva (Kanan)";
   centerText(tft, sideHint, UI_Y + 42, 1, ST77XX_CYAN);
 
   tft.fillRect(0, UI_Y + 184, SCREEN_W, 56, ST77XX_BLACK);
@@ -1826,7 +1834,7 @@ void processEspNowPackets() {
       case PKT_BYE:
         if (radarState != RS_SCANNING) {
           beepBack();
-          message("Teman Keluar", "Kembali scan...", ST77XX_ORANGE);
+          message(String(PEER_LABEL) + " Keluar", "Kembali scan...", ST77XX_ORANGE);
           delay(1000);
           radarState = RS_SCANNING;
           nearStreak = 0;
@@ -2538,7 +2546,7 @@ void drawInboxScreen() {
     centerText(tft, "PESAN MASUK", UI_Y + 8, 2, EYE_PINK);
     if (lastPoke.message.length() == 0) {
       centerText(tft, "Belum ada pesan", UI_Y + 95, 2, ST77XX_WHITE);
-      centerText(tft, "Kirim dari Web / Teman", UI_Y + 125, 1, ST77XX_CYAN);
+      centerText(tft, String("Kirim dari Web / ") + PEER_LABEL, UI_Y + 125, 1, ST77XX_CYAN);
     } else {
       uint16_t col = pokeMoodColor(lastPoke.mood);
       centerText(tft, pokeMoodTitle(lastPoke.mood), UI_Y + 34, 2, col);
