@@ -89,11 +89,12 @@ create policy "Public read pokes"
   for select
   using (true);
 
--- Tabel Custom Ucapan + Melodi 8-bit
+-- Tabel Custom Ucapan + Melodi 8-bit (bisa ditargetkan ke Riki / Ziva / Semua)
 create table if not exists public.words (
   id uuid primary key default gen_random_uuid(),
   text text not null,
   melody text not null default 'none' check (melody in ('none', 'birthday', 'twinkle', 'romantic', 'victory', 'lullaby')),
+  target text not null default 'all' check (target in ('all', 'device_a', 'device_b')),
   sort_order integer not null default 0,
   created_at timestamptz not null default now()
 );

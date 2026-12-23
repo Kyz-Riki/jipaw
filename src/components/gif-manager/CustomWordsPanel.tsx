@@ -13,6 +13,12 @@ import {
   Volume2,
 } from 'lucide-react';
 import {
+  DEVICE_PROFILES,
+  getTargetDisplayLabel,
+  getTargetShortLabel,
+  type DeviceTargetKey,
+} from '@/lib/devices';
+import {
   getMelodyMeta,
   MELODY_CATALOG,
   playBrowserMelodyPreview,
@@ -25,15 +31,32 @@ interface WordItem {
   id: string;
   text: string;
   melody: WordMelody;
+  target?: DeviceTargetKey;
   sort_order: number;
   created_at: string;
 }
+
+const TARGET_OPTIONS: Array<{ value: DeviceTargetKey; label: string; sub: string }> = [
+  { value: 'all', label: 'Semua', sub: 'Riki & Ziva' },
+  {
+    value: 'device_a',
+    label: DEVICE_PROFILES.device_a.owner,
+    sub: DEVICE_PROFILES.device_a.code,
+  },
+  {
+    value: 'device_b',
+    label: DEVICE_PROFILES.device_b.owner,
+    sub: DEVICE_PROFILES.device_b.code,
+  },
+];
 
 const WORDS_SQL_SNIPPET = `create table if not exists public.words (
   id uuid primary key default gen_random_uuid(),
   text text not null,
   melody text not null default 'none'
     check (melody in ('none', 'birthday', 'twinkle', 'romantic', 'victory', 'lullaby')),
+  target text not null default 'all'
+    check (target in ('all', 'device_a', 'device_b')),
   sort_order integer not null default 0,
   created_at timestamptz not null default now()
 );
@@ -42,6 +65,10 @@ alter table public.words enable row level security;
 
 create policy "Public read words"
   on public.words for select using (true);`;
+
+const WORDS_TARGET_ALTER_SQL = `alter table public.words
+  add column if not exists target text not null default 'all'
+  check (target in ('all', 'device_a', 'device_b'));`;
 
 const SUGGESTED_WORDS: Array<{ label: string; text: string; melody: WordMelody }> = [
   {
@@ -66,6 +93,16 @@ const SUGGESTED_WORDS: Array<{ label: string; text: string; melody: WordMelody }
   },
 ];
 
+function targetBadgeStyle(target: DeviceTargetKey): string {
+  if (target === 'device_a') {
+    return 'bg-cyan-950/60 border-cyan-700/60 text-cyan-200';
+  }
+  if (target === 'device_b') {
+    return 'bg-pink-950/60 border-pink-700/60 text-pink-200';
+  }
+  return 'bg-[#1c1917] border-[#44403c] text-[#d6d3d1]';
+}
+
 interface CustomWordsPanelProps {
   pinRequired: boolean;
   pinVerified: boolean;
@@ -79,15 +116,18 @@ export function CustomWordsPanel({
   getWriteHeaders,
   onUnauthorized,
 }: CustomWordsPanelProps) {
+  const [target, setTarget] = useState<DeviceTargetKey>('all');
   const [text, setText] = useState('');
   const [melody, setMelody] = useState<WordMelody>('none');
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<FeedbackState | null>(null);
 
   const [words, setWords] = useState<WordItem[]>([]);
+  const [filterTarget, setFilterTarget] = useState<DeviceTargetKey>('all');
   const [loadingList, setLoadingList] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   const [tableMissing, setTableMissing] = useState(false);
+  const [targetColumnMissing, setTargetColumnMissing] = useState(false);
   const [busyWordId, setBusyWordId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -99,12 +139,14 @@ export function CustomWordsPanel({
       const json = (await res.json()) as {
         data?: WordItem[];
         tableMissing?: boolean;
+        targetColumnMissing?: boolean;
         error?: string;
       };
       if (!res.ok) {
         throw new Error(json.error || 'Gagal memuat daftar ucapan.');
       }
       setTableMissing(Boolean(json.tableMissing));
+      setTargetColumnMissing(Boolean(json.targetColumnMissing));
       if (json.tableMissing && json.error) {
         setListError(json.error);
       }
@@ -127,6 +169,7 @@ export function CustomWordsPanel({
         const json = (await res.json()) as {
           data?: WordItem[];
           tableMissing?: boolean;
+          targetColumnMissing?: boolean;
           error?: string;
         };
         if (cancelled) return;
@@ -134,6 +177,7 @@ export function CustomWordsPanel({
           throw new Error(json.error || 'Gagal memuat daftar ucapan.');
         }
         setTableMissing(Boolean(json.tableMissing));
+        setTargetColumnMissing(Boolean(json.targetColumnMissing));
         if (json.tableMissing && json.error) {
           setListError(json.error);
         }
@@ -167,27 +211,29 @@ export function CustomWordsPanel({
       const res = await fetch('/api/words', {
         method: 'POST',
         headers: getWriteHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ text: trimmed, melody }),
+        body: JSON.stringify({ text: trimmed, melody, target }),
       });
       const json = (await res.json()) as {
         error?: string;
         pinRequired?: boolean;
         tableMissing?: boolean;
+        targetColumnMissing?: boolean;
       };
 
       if (res.ok) {
         setText('');
         setMelody('none');
         setTableMissing(false);
+        setTargetColumnMissing(false);
         await fetchWords();
         setSaveFeedback({
           type: 'success',
-          message:
-            'Ucapan tersimpan! ESP32 Riki & Ziva akan sinkron saat boot atau tap OK di menu Ucapan.',
+          message: `Ucapan untuk ${getTargetDisplayLabel(target)} tersimpan! ESP32 akan sinkron saat boot atau tap OK di menu Ucapan.`,
         });
       } else {
         onUnauthorized(res, json);
         if (json.tableMissing) setTableMissing(true);
+        if (json.targetColumnMissing) setTargetColumnMissing(true);
         setSaveFeedback({
           type: 'error',
           message: json.error || 'Gagal menyimpan ucapan.',
@@ -229,6 +275,12 @@ export function CustomWordsPanel({
     }
   };
 
+  const filteredWords = words.filter((item) => {
+    const itemTarget = item.target ?? 'all';
+    if (filterTarget === 'all') return true;
+    return itemTarget === 'all' || itemTarget === filterTarget;
+  });
+
   const canSave =
     text.trim().length > 0 && !saving && (!pinRequired || pinVerified);
 
@@ -244,18 +296,50 @@ export function CustomWordsPanel({
             <span>Custom Ucapan &amp; Melodi 8-Bit</span>
           </h2>
           <p className="text-xs text-[#a8a29e] mt-0.5">
-            Tampil di menu <strong>Ucapan</strong> ESP32 Riki &amp; Ziva (tersimpan offline di LittleFS).
+            Atur ucapan khusus untuk <strong>Riki</strong>, <strong>Ziva</strong>, atau keduanya di menu <strong>Ucapan</strong> ESP32.
           </p>
         </div>
 
-        {/* Text Input */}
+        {/* 1. Target Device */}
+        <div className="space-y-2">
+          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#a8a29e]">
+            1. Tampilkan di Device
+          </label>
+          <div className="grid grid-cols-3 gap-2">
+            {TARGET_OPTIONS.map((opt) => {
+              const active = target === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setTarget(opt.value)}
+                  className={`min-h-[54px] text-center px-2 py-2 rounded-xl border transition-all active:scale-95 cursor-pointer ${
+                    active
+                      ? 'bg-[#78350f] border-[#d97706] text-[#fef3c7]'
+                      : 'bg-[#1c1917] border-[#44403c] text-[#d6d3d1] hover:border-[#78716c]'
+                  }`}
+                >
+                  <div className="text-xs sm:text-sm font-bold flex items-center justify-center gap-1">
+                    {active && <Check className="w-3.5 h-3.5 shrink-0 text-[#fbbf24]" />}
+                    <span className="truncate">{opt.label}</span>
+                  </div>
+                  <div className="text-[10px] text-[#a8a29e] mt-0.5 truncate">
+                    {opt.sub}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 2. Text Input */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <label
               htmlFor="custom-word-input"
               className="block text-[11px] font-semibold uppercase tracking-wider text-[#a8a29e]"
             >
-              1. Teks Ucapan (Enter = Baris Baru)
+              2. Teks Ucapan (Enter = Baris Baru)
             </label>
             <span className="text-xs text-[#a8a29e]">{text.length}/80</span>
           </div>
@@ -286,10 +370,10 @@ export function CustomWordsPanel({
           </div>
         </div>
 
-        {/* Melody Picker + Browser 8-bit Audio Preview */}
+        {/* 3. Melody Picker + Browser 8-bit Audio Preview */}
         <div className="space-y-2">
           <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#a8a29e]">
-            2. Melodi Buzzer 8-Bit (Opsional)
+            3. Melodi Buzzer 8-Bit (Opsional)
           </label>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
             <button
@@ -373,8 +457,9 @@ export function CustomWordsPanel({
               </span>
             ) : (
               <>
-                Maksimal <strong>16 ucapan</strong> tersinkron. Bila kosong, memakai 5
-                ucapan bawaan.
+                Tujuan:{' '}
+                <strong className="text-[#fef3c7]">{getTargetDisplayLabel(target)}</strong>{' '}
+                (maks 16 ucapan per device)
               </>
             )}
           </p>
@@ -391,7 +476,7 @@ export function CustomWordsPanel({
             ) : (
               <>
                 <Plus className="w-4 h-4" />
-                Tambah Ucapan
+                Tambah untuk {getTargetShortLabel(target)}
               </>
             )}
           </button>
@@ -414,21 +499,62 @@ export function CustomWordsPanel({
         </div>
       )}
 
-      {/* Daftar Custom Ucapan */}
+      {!tableMissing && targetColumnMissing && (
+        <div className="bg-amber-950/40 border border-amber-600/60 rounded-2xl p-4 space-y-2">
+          <p className="text-sm font-semibold text-amber-200 flex items-center gap-2">
+            <TriangleAlert className="w-4 h-4 text-amber-400 shrink-0" />
+            Update Satu Kali di Supabase: Tambah Kolom Target (Riki / Ziva)
+          </p>
+          <p className="text-xs text-amber-100/80">
+            Jalankan 1 perintah SQL ini di <strong>Supabase SQL Editor</strong> supaya bisa
+            memilih ucapan khusus untuk Riki atau Ziva:
+          </p>
+          <pre className="text-[11px] bg-[#0c0a09] border border-[#44403c] rounded-xl p-3 overflow-x-auto text-[#e7e5e4] font-mono">
+            {WORDS_TARGET_ALTER_SQL}
+          </pre>
+        </div>
+      )}
+
+      {/* Daftar Custom Ucapan + Filter per Device */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2 px-0.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-[#a8a29e]">
-            Ucapan Aktif ({words.length}/16)
+            Ucapan Aktif ({filteredWords.length})
           </h2>
-          <button
-            type="button"
-            onClick={() => void fetchWords()}
-            disabled={loadingList}
-            className="min-h-[36px] inline-flex items-center gap-1.5 text-xs bg-[#292524] hover:bg-[#44403c] border border-[#44403c] px-3 py-1.5 rounded-xl text-[#d6d3d1] disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} />
-            <span>Muat Ulang</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            {(['all', 'device_a', 'device_b'] as const).map((key) => {
+              const active = filterTarget === key;
+              const label =
+                key === 'all'
+                  ? 'Semua'
+                  : key === 'device_a'
+                    ? DEVICE_PROFILES.device_a.owner
+                    : DEVICE_PROFILES.device_b.owner;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setFilterTarget(key)}
+                  className={`min-h-[32px] text-xs px-2.5 py-1 rounded-lg border cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[#78350f] border-[#d97706] text-[#fef3c7] font-semibold'
+                      : 'bg-[#292524] border-[#44403c] text-[#a8a29e] hover:text-[#e7e5e4]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => void fetchWords()}
+              disabled={loadingList}
+              title="Muat ulang daftar ucapan"
+              className="min-w-[34px] min-h-[32px] inline-flex items-center justify-center bg-[#292524] hover:bg-[#44403c] border border-[#44403c] px-2 py-1 rounded-lg text-[#d6d3d1] disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
         </div>
 
         {listError && !tableMissing && (
@@ -443,13 +569,15 @@ export function CustomWordsPanel({
             <LoaderCircle className="w-4 h-4 animate-spin text-[#d97706]" />
             <span>Memuat daftar ucapan...</span>
           </div>
-        ) : words.length === 0 ? (
+        ) : filteredWords.length === 0 ? (
           <div className="bg-[#292524] border border-[#44403c] rounded-2xl p-8 text-center text-sm text-[#a8a29e]">
-            Belum ada ucapan custom. Saat ini ESP32 memakai 5 ucapan bawaan.
+            Belum ada ucapan custom untuk filter ini. Bila kosong, ESP32 memakai 5 ucapan
+            bawaan.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {words.map((item, idx) => {
+            {filteredWords.map((item, idx) => {
+              const itemTarget: DeviceTargetKey = item.target ?? 'all';
               const melodyMeta = getMelodyMeta(item.melody);
               const isBusy = busyWordId === item.id;
               const isConfirming = confirmDeleteId === item.id;
@@ -460,10 +588,21 @@ export function CustomWordsPanel({
                   className="bg-[#292524] border border-[#44403c] rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between gap-2.5"
                 >
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-[#78716c]">
-                        Ucapan #{idx + 1}
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] font-semibold text-[#78716c]">
+                          #{idx + 1}
+                        </span>
+                        <span
+                          className={`text-[11px] px-2 py-0.5 rounded-full border font-medium ${targetBadgeStyle(
+                            itemTarget
+                          )}`}
+                        >
+                          {itemTarget === 'all'
+                            ? 'Riki & Ziva'
+                            : `Khusus ${getTargetShortLabel(itemTarget)}`}
+                        </span>
+                      </div>
                       {melodyMeta ? (
                         <button
                           type="button"

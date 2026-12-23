@@ -1,12 +1,13 @@
 import { connection, NextResponse } from 'next/server';
 import { getErrorMessage, NO_STORE_HEADERS, verifyAdminPin } from '@/lib/api-auth';
 import {
+  isMissingColumnError,
   isMissingRelationError,
   parseDeviceId,
   recordDeviceHeartbeat,
 } from '@/lib/device-presence';
 import { isValidWordMelody } from '@/lib/melodies';
-import { sanitizeEspText } from '@/lib/pokes';
+import { isValidPokeTarget, sanitizeEspText } from '@/lib/pokes';
 import { getSupabaseClient } from '@/lib/supabase';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 
@@ -21,12 +22,33 @@ export async function GET(request: Request) {
     }
 
     const supabase = getSupabaseClient();
-    const { data, error } = await supabase
+    let query = supabase
       .from('words')
-      .select('id, text, melody, sort_order, created_at')
+      .select('id, text, melody, target, sort_order, created_at')
       .order('sort_order', { ascending: true })
       .order('created_at', { ascending: true })
-      .limit(16);
+      .limit(deviceId ? 16 : 48);
+
+    if (deviceId) {
+      query = query.in('target', ['all', deviceId]);
+    }
+
+    const firstTry = await query;
+    let data: unknown[] | null = firstTry.data;
+    let error = firstTry.error;
+    let targetColumnMissing = false;
+
+    if (error && isMissingColumnError(error, 'target')) {
+      targetColumnMissing = true;
+      const fallback = await supabase
+        .from('words')
+        .select('id, text, melody, sort_order, created_at')
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true })
+        .limit(deviceId ? 16 : 48);
+      data = (fallback.data ?? []).map((row) => ({ ...row, target: 'all' }));
+      error = fallback.error;
+    }
 
     if (error) {
       if (isMissingRelationError(error, 'words')) {
@@ -34,6 +56,7 @@ export async function GET(request: Request) {
           {
             data: [],
             tableMissing: true,
+            targetColumnMissing: false,
             error:
               'Tabel "words" belum dibuat di Supabase. Jalankan SQL setup tabel words di Supabase SQL Editor terlebih dahulu.',
           },
@@ -44,7 +67,7 @@ export async function GET(request: Request) {
     }
 
     return NextResponse.json(
-      { data: data ?? [], tableMissing: false },
+      { data: data ?? [], tableMissing: false, targetColumnMissing },
       { headers: NO_STORE_HEADERS }
     );
   } catch (error: unknown) {
@@ -64,6 +87,7 @@ export async function POST(request: Request) {
     const body = (await request.json()) as {
       text?: unknown;
       melody?: unknown;
+      target?: unknown;
     };
 
     const rawText = typeof body.text === 'string' ? body.text : '';
@@ -83,12 +107,44 @@ export async function POST(request: Request) {
       );
     }
 
+    const target = body.target ?? 'all';
+    if (!isValidPokeTarget(target)) {
+      return NextResponse.json(
+        { error: 'Target ucapan harus all, device_a (Riki), atau device_b (Ziva).' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
     const supabaseAdmin = getSupabaseAdmin();
-    const { data, error } = await supabaseAdmin
+    const firstInsert = await supabaseAdmin
       .from('words')
-      .insert([{ text, melody }])
-      .select('id, text, melody, sort_order, created_at')
+      .insert([{ text, melody, target }])
+      .select('id, text, melody, target, sort_order, created_at')
       .single();
+
+    let data: unknown = firstInsert.data;
+    let error = firstInsert.error;
+
+    if (error && isMissingColumnError(error, 'target')) {
+      if (target !== 'all') {
+        return NextResponse.json(
+          {
+            error:
+              'Kolom "target" belum ditambahkan pada tabel words di Supabase. Jalankan SQL ALTER TABLE di bawah agar ucapan khusus Riki/Ziva aktif.',
+            targetColumnMissing: true,
+          },
+          { status: 503, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const fallbackInsert = await supabaseAdmin
+        .from('words')
+        .insert([{ text, melody }])
+        .select('id, text, melody, sort_order, created_at')
+        .single();
+      data = fallbackInsert.data ? { ...fallbackInsert.data, target: 'all' } : null;
+      error = fallbackInsert.error;
+    }
 
     if (error) {
       if (isMissingRelationError(error, 'words')) {
