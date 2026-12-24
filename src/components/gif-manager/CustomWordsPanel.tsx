@@ -36,6 +36,8 @@ interface WordItem {
   created_at: string;
 }
 
+const SHOW_WORDS_HISTORY: boolean = false;
+
 const TARGET_OPTIONS: Array<{ value: DeviceTargetKey; label: string; sub: string }> = [
   { value: 'all', label: 'Semua', sub: 'Riki & Ziva' },
   {
@@ -515,7 +517,8 @@ export function CustomWordsPanel({
         </div>
       )}
 
-      {/* Daftar Custom Ucapan + Filter per Device */}
+      {/* Daftar Custom Ucapan + Filter per Device (disembunyikan sementara) */}
+      {SHOW_WORDS_HISTORY && (
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-[#a8a29e]">
@@ -662,6 +665,7 @@ export function CustomWordsPanel({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 }

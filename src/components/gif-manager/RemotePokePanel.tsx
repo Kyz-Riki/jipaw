@@ -36,6 +36,7 @@ import type { PokeMood, PokeRecord, PokeTarget } from '@/lib/pokes';
 import type { FeedbackState } from './types';
 
 const SENDER_STORAGE_KEY = 'esp32_poke_sender_name';
+const SHOW_POKE_HISTORY: boolean = false;
 
 const TARGET_OPTIONS: Array<{ value: PokeTarget; label: string; sub: string }> = [
   { value: 'all', label: 'Semua', sub: 'Riki & Ziva' },
@@ -614,7 +615,8 @@ export function RemotePokePanel({
         </div>
       )}
 
-      {/* Riwayat Pesan Terkirim */}
+      {/* Riwayat Pesan Terkirim (disembunyikan sementara) */}
+      {SHOW_POKE_HISTORY && (
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2 px-0.5">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-[#a8a29e]">
@@ -772,6 +774,7 @@ export function RemotePokePanel({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 }
